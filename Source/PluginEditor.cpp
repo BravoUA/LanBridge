@@ -50,7 +50,7 @@ LanBridgeAudioProcessorEditor::LanBridgeAudioProcessorEditor(LanBridgeAudioProce
     portEditor_.setText(juce::String(processor_.getTargetPort()), false);
     addAndMakeVisible(portEditor_);
 
-    styleDarkEditor(nameEditor_, "Reaper Master");
+    styleDarkEditor(nameEditor_, "Name (* = any RX)");
     nameEditor_.setText(processor_.getStreamName(), false);
     addAndMakeVisible(nameEditor_);
 
@@ -207,7 +207,12 @@ void LanBridgeAudioProcessorEditor::applyNetworkFromUi() {
         nameEditor_.getText(),
         pskEditor_.getText()
     );
-    feedbackText_ = "Applied: " + processor_.transport.getActiveHost() + ":" + juce::String(processor_.transport.getActivePort());
+    const uint32_t sid = processor_.transport.getActiveStreamId();
+    const juce::String idTag = sid == 0
+        ? "ANY *"
+        : "#" + juce::String::toHexString(static_cast<juce::int64>(sid)).paddedLeft('0', 8).toUpperCase();
+    feedbackText_ = "Applied: " + processor_.transport.getActiveHost() + ":"
+        + juce::String(processor_.transport.getActivePort()) + " [" + idTag + "]";
     feedbackTimer_ = 90;
     repaint();
 }
@@ -288,13 +293,18 @@ void LanBridgeAudioProcessorEditor::paint(juce::Graphics& g) {
 
     const bool running = processor_.isStreamRunning();
     const bool isTx = processor_.apvts.getRawParameterValue("mode")->load() < 0.5f;
+    const uint32_t activeId = processor_.transport.getActiveStreamId();
+    const juce::String idBadge = activeId == 0
+        ? "ANY *"
+        : processor_.getStreamName() + " #"
+            + juce::String::toHexString(static_cast<juce::int64>(activeId)).paddedLeft('0', 8).toUpperCase();
     g.setColour(running ? (isTx ? kAccent : kGreen) : kRed);
     g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
     const juce::String statusText = running
-        ? (isTx ? "TX ACTIVE  ->  " : "RX ACTIVE  <-  ")
+        ? (isTx ? "TX [" : "RX [") + idBadge + (isTx ? "] -> " : "] <- ")
             + processor_.transport.getActiveHost() + ":" + juce::String(processor_.transport.getActivePort())
         : "STOPPED";
-    g.drawText(statusText, 20, 33, 390, 16, juce::Justification::left);
+    g.drawText(statusText, 20, 33, 392, 16, juce::Justification::left);
 
     // Card 1: Network & Routing
     g.setColour(kBgPanel);
@@ -311,10 +321,10 @@ void LanBridgeAudioProcessorEditor::paint(juce::Graphics& g) {
     g.drawText("This PC LAN IP: " + localIpText_, 320, 80, 364, 20, juce::Justification::right);
 
     g.setColour(kTextDim);
-    g.drawText("Destination / Multicast IP", 36, 104, 200, 14, juce::Justification::left);
-    g.drawText("UDP Port", 244, 104, 90, 14, juce::Justification::left);
-    g.drawText("Stream Name", 342, 104, 140, 14, juce::Justification::left);
-    g.drawText("PSK Key (optional)", 490, 104, 120, 14, juce::Justification::left);
+    g.drawText("Destination / Multicast IP", 36, 104, 186, 14, juce::Justification::left);
+    g.drawText("UDP Port", 230, 104, 76, 14, juce::Justification::left);
+    g.drawText("Stream Name / Filter (*=any)", 314, 104, 168, 14, juce::Justification::left);
+    g.drawText("PSK Key (optional)", 490, 104, 124, 14, juce::Justification::left);
     g.drawText("Auto-Discovered LAN Streams", 36, 158, 260, 14, juce::Justification::left);
 
     if (feedbackTimer_ > 0 && feedbackText_.isNotEmpty()) {
@@ -405,12 +415,13 @@ void LanBridgeAudioProcessorEditor::paint(juce::Graphics& g) {
          / static_cast<float>(processor_.transport.getFifoCapacitySamples())) * 100.0f);
     const juce::String telemetry =
         "Pkts: " + juce::String(processor_.transport.getPacketsTransferred())
-        + "   |   Rate: " + juce::String(liveKbps_, 0) + " kbps"
-        + "   |   Lost: " + juce::String(processor_.transport.getDroppedPackets())
-        + "   |   Overruns: " + juce::String(processor_.transport.getOverruns())
-        + "   |   FIFO: " + juce::String(fifoPct) + "%"
-        + "   |   Est. Latency: " + juce::String(processor_.getEstimatedLatencyMs(), 2) + " ms"
-        + "   |   SR: " + juce::String(processor_.getCurrentSampleRate() / 1000.0, 1) + " kHz";
+        + "  |  " + juce::String(liveKbps_, 0) + " kbps"
+        + "  |  Lost: " + juce::String(processor_.transport.getDroppedPackets())
+        + "  |  Ignored: " + juce::String(processor_.transport.getIgnoredPackets())
+        + "  |  Ovr: " + juce::String(processor_.transport.getOverruns())
+        + "  |  FIFO: " + juce::String(fifoPct) + "%"
+        + "  |  Lat: " + juce::String(processor_.getEstimatedLatencyMs(), 2) + " ms"
+        + "  |  " + juce::String(processor_.getCurrentSampleRate() / 1000.0, 1) + " kHz";
 
     g.setColour(kTextMuted);
     g.setFont(juce::FontOptions(11.0f));
@@ -424,9 +435,9 @@ void LanBridgeAudioProcessorEditor::resized() {
     startStopButton_.setBounds(620, 13, 80, 30);
 
     // Network row
-    hostEditor_.setBounds(36, 121, 200, 28);
-    portEditor_.setBounds(244, 121, 90, 28);
-    nameEditor_.setBounds(342, 121, 140, 28);
+    hostEditor_.setBounds(36, 121, 186, 28);
+    portEditor_.setBounds(230, 121, 76, 28);
+    nameEditor_.setBounds(314, 121, 168, 28);
     pskEditor_.setBounds(490, 121, 124, 28);
     applyButton_.setBounds(622, 121, 62, 28);
     discoveredBox_.setBounds(36, 176, 648, 28);

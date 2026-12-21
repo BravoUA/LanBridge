@@ -34,6 +34,7 @@ void UdpAudioTransport::startSender(const TransportConfig& cfg) {
     stopTransport();
     activeHost_ = cfg.host.trim().isNotEmpty() ? cfg.host.trim() : "239.255.10.10";
     streamName_ = cfg.streamName.trim().isNotEmpty() ? cfg.streamName.trim() : "Reaper Master";
+    streamId_.store(hashStreamName(streamName_.toRawUTF8()), std::memory_order_relaxed);
     activePort_ = cfg.port;
     framesPerPacket_ = (std::max)(32, (std::min)(512, cfg.framesPerPacket));
     jitterPackets_ = (std::max)(0, (std::min)(8, cfg.jitterPackets));
@@ -53,6 +54,7 @@ void UdpAudioTransport::startSender(const TransportConfig& cfg) {
     bytesTransferred_.store(0, std::memory_order_relaxed);
     overruns_.store(0, std::memory_order_relaxed);
     droppedPackets_.store(0, std::memory_order_relaxed);
+    ignoredPackets_.store(0, std::memory_order_relaxed);
 
     socket_ = std::make_unique<juce::DatagramSocket>(false);
     socket_->setEnablePortReuse(true);
@@ -86,7 +88,8 @@ void UdpAudioTransport::startSender(const TransportConfig& cfg) {
 void UdpAudioTransport::startReceiver(const TransportConfig& cfg) {
     stopTransport();
     activeHost_ = cfg.host.trim().isNotEmpty() ? cfg.host.trim() : "239.255.10.10";
-    streamName_ = cfg.streamName.trim().isNotEmpty() ? cfg.streamName.trim() : "Reaper Master";
+    streamName_ = cfg.streamName.trim(); // Empty or "*" accepts any stream
+    streamId_.store(hashStreamName(streamName_.toRawUTF8()), std::memory_order_relaxed);
     activePort_ = cfg.port;
     framesPerPacket_ = (std::max)(32, (std::min)(512, cfg.framesPerPacket));
     jitterPackets_ = (std::max)(0, (std::min)(8, cfg.jitterPackets));
@@ -106,6 +109,7 @@ void UdpAudioTransport::startReceiver(const TransportConfig& cfg) {
     bytesTransferred_.store(0, std::memory_order_relaxed);
     overruns_.store(0, std::memory_order_relaxed);
     droppedPackets_.store(0, std::memory_order_relaxed);
+    ignoredPackets_.store(0, std::memory_order_relaxed);
 
     socket_ = std::make_unique<juce::DatagramSocket>(false);
     socket_->setEnablePortReuse(true);
@@ -218,6 +222,7 @@ void UdpAudioTransport::run() {
                 hdr.codec = static_cast<uint8_t>(settings.codec);
                 hdr.channels = settings.channels;
                 hdr.flags = flags;
+                hdr.streamId = streamId_.load(std::memory_order_relaxed);
                 hdr.sequence = sequence_++;
                 hdr.timestamp = timestamp_;
                 hdr.sampleRate = settings.sampleRate;
@@ -247,6 +252,13 @@ void UdpAudioTransport::run() {
             FrameHeader hdr {};
             std::memcpy(&hdr, packet.data(), sizeof(FrameHeader));
             if (!isHeaderValid(hdr)) continue;
+
+            // Filter incoming audio strictly by Stream Name ID (0 = wildcard: accept any)
+            const uint32_t expectedId = streamId_.load(std::memory_order_relaxed);
+            if (expectedId != 0 && hdr.streamId != expectedId) {
+                ignoredPackets_.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
 
             if (lastRxSequence_ > 0 && hdr.sequence > lastRxSequence_ + 1) {
                 const uint32_t lost = hdr.sequence - lastRxSequence_ - 1;

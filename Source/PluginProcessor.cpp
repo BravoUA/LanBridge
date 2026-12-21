@@ -125,11 +125,13 @@ lanbridge::TransportConfig LanBridgeAudioProcessor::buildTransportConfig() const
 void LanBridgeAudioProcessor::applyNetworkSettings(const juce::String& host, int port,
                                                    const juce::String& streamName,
                                                    const juce::String& psk) {
+    const bool isTx = apvts.getRawParameterValue("mode")->load() < 0.5f;
     {
         std::lock_guard<std::mutex> lock(settingsMutex_);
         targetHost_ = host.trim().isNotEmpty() ? host.trim() : "239.255.10.10";
         targetPort_ = juce::jlimit(1024, 65535, port);
-        streamName_ = streamName.trim().isNotEmpty() ? streamName.trim() : "Reaper Master";
+        const auto trimmedName = streamName.trim();
+        streamName_ = isTx ? (trimmedName.isNotEmpty() ? trimmedName : "Reaper Master") : trimmedName;
         pskKey_ = psk;
         apvts.state.setProperty("targetHost", targetHost_, nullptr);
         apvts.state.setProperty("targetPort", targetPort_, nullptr);

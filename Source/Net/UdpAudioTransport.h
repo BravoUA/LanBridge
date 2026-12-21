@@ -46,6 +46,8 @@ public:
     uint64_t getBytesTransferred() const noexcept { return bytesTransferred_.load(std::memory_order_relaxed); }
     uint64_t getOverruns() const noexcept { return overruns_.load(std::memory_order_relaxed); }
     uint64_t getDroppedPackets() const noexcept { return droppedPackets_.load(std::memory_order_relaxed); }
+    uint64_t getIgnoredPackets() const noexcept { return ignoredPackets_.load(std::memory_order_relaxed); }
+    uint32_t getActiveStreamId() const noexcept { return streamId_.load(std::memory_order_relaxed); }
     int getFifoReadySamples() const noexcept { return fifo_.getNumReady(); }
     int getFifoCapacitySamples() const noexcept { return kRingCapacitySamples; }
     juce::String getActiveHost() const { return activeHost_; }
@@ -84,10 +86,12 @@ private:
 
     std::atomic<bool> active_ { false };
     std::atomic<bool> isSenderAtomic_ { true };
+    std::atomic<uint32_t> streamId_ { 0 };
     std::atomic<uint64_t> packetsTransferred_ { 0 };
     std::atomic<uint64_t> bytesTransferred_ { 0 };
     std::atomic<uint64_t> overruns_ { 0 };
     std::atomic<uint64_t> droppedPackets_ { 0 };
+    std::atomic<uint64_t> ignoredPackets_ { 0 };
 };
 
 } // namespace lanbridge

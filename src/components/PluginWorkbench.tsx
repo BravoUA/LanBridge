@@ -30,6 +30,21 @@ const SAMPLE_RATES: SampleRate[] = [44100, 48000, 96000];
 const BUFFER_SIZES: BufferSamples[] = [32, 64, 128, 256, 512];
 const CHANNELS: ChannelCount[] = [1, 2, 4];
 
+function computeStreamIdHex(name: string): string {
+  const trimmed = name.trim();
+  if (!trimmed || trimmed === '*') return 'ANY *';
+  const bytes = new TextEncoder().encode(trimmed);
+  let hash = 2166136261 >>> 0;
+  for (let i = 0; i < bytes.length; i++) {
+    let c = bytes[i];
+    if (c >= 65 && c <= 90) c += 32;
+    hash ^= c;
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  if (hash === 0) hash = 1;
+  return `#${hash.toString(16).toUpperCase().padStart(8, '0')}`;
+}
+
 export function PluginWorkbench({
   config,
   metrics,
@@ -48,6 +63,7 @@ export function PluginWorkbench({
   const segCodec = (metrics.codecLatencyMs / totalForBar) * 100;
   const segNet = (metrics.networkLatencyMs / totalForBar) * 100;
   const segJitter = (metrics.jitterLatencyMs / totalForBar) * 100;
+  const streamIdHex = computeStreamIdHex(config.streamName);
 
   return (
     <div className="space-y-10">
@@ -160,8 +176,8 @@ export function PluginWorkbench({
                   <h2 className="text-lg font-semibold tracking-tight text-[#e6e9ef]">
                     {config.pluginName}
                   </h2>
-                  <span className="text-xs text-[#9aa3b2]">
-                    {config.streamName} · {config.targetHost}:{config.port}
+                  <span className="text-xs text-[#9aa3b2] font-mono tabular-nums">
+                    {config.streamName.trim() ? `${config.streamName.trim()} [${streamIdHex}]` : 'ANY *'} · {config.targetHost}:{config.port}
                   </span>
                 </div>
                 <p className="text-xs text-[#6c7587] mt-0.5">
@@ -649,6 +665,28 @@ export function PluginWorkbench({
                   className="w-full px-3 py-2 text-xs font-mono tabular-nums bg-[#0f1115] border border-[#262b36] rounded-lg text-[#e6e9ef] focus:border-[#e5a93b] focus:outline-none"
                 />
               </div>
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <label htmlFor="stream-name" className="text-[#9aa3b2]">
+                  Імʼя / фільтр потоку (Stream Name)
+                </label>
+                <span className="font-mono tabular-nums text-[#e5a93b]">
+                  ID: {streamIdHex}
+                </span>
+              </div>
+              <input
+                id="stream-name"
+                type="text"
+                placeholder="Наприклад: Reaper Master (* або пусто = будь-який RX)"
+                value={config.streamName}
+                onChange={(e) => onChange('streamName', e.target.value)}
+                className="w-full px-3 py-2 text-xs font-mono bg-[#0f1115] border border-[#262b36] rounded-lg text-[#e6e9ef] focus:border-[#e5a93b] focus:outline-none"
+              />
+              <p className="text-[11px] text-[#6c7587] leading-snug">
+                TX маркує пакети цим імʼям, а RX приймає лише збіги (на одній IP-адресі й порті можна вести кілька окремих потоків: Master, Vocals, Drums). Пусто або <code className="font-mono text-[#9aa3b2]">*</code> на RX — приймати будь-який потік.
+              </p>
             </div>
 
             {/* Reliability & Security Modules */}

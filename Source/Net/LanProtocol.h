@@ -5,11 +5,11 @@ namespace lanbridge {
 
 static constexpr uint32_t kMagic = 0x424E414Cu; // "LANB"
 static constexpr uint32_t kBeaconMagic = 0x4E43424Cu; // "LBCN" discovery beacon
-static constexpr uint8_t  kProtocolVersion = 2;
+static constexpr uint8_t  kProtocolVersion = 3;
 static constexpr uint16_t kDefaultPort = 49160;
 static constexpr uint16_t kDiscoveryPort = 49161;
 static constexpr const char* kDefaultMulticast = "239.255.10.10";
-static constexpr uint16_t kMaxUdpPayload = 1440; // MTU-safe with optional 16-byte AEAD tag
+static constexpr uint16_t kMaxUdpPayload = 1436; // MTU-safe with 28-byte header + 16-byte AEAD tag
 
 enum class CodecId : uint8_t {
     PCM24 = 0, // Uncompressed 24-bit signed int (Lossless)
@@ -27,13 +27,33 @@ enum class PacketFlags : uint8_t {
     Encrypted = 1 << 4,
 };
 
+// Case-insensitive FNV-1a 32-bit hash for routing/filtering by Stream Name.
+// Returns 0 for empty string or "*" (wildcard: receiver accepts any stream).
+inline uint32_t hashStreamName(const char* name) noexcept {
+    if (name == nullptr) return 0;
+    while (*name == ' ' || *name == '\t') ++name;
+    if (*name == '\0' || (name[0] == '*' && (name[1] == '\0' || name[1] == ' ')))
+        return 0;
+
+    uint32_t hash = 2166136261u;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(name); *p != 0; ++p) {
+        unsigned char c = *p;
+        if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c + 32);
+        hash ^= static_cast<uint32_t>(c);
+        hash *= 16777619u;
+    }
+    // Never return 0 for a real named stream
+    return hash == 0 ? 1u : hash;
+}
+
 #pragma pack(push, 1)
 struct FrameHeader {
     uint32_t magic;          // kMagic ("LANB")
-    uint8_t  version;        // kProtocolVersion
+    uint8_t  version;        // kProtocolVersion (3)
     uint8_t  codec;          // static_cast<uint8_t>(CodecId)
     uint8_t  channels;       // 1, 2, or 4
     uint8_t  flags;          // PacketFlags bitmask
+    uint32_t streamId;       // FNV-1a hash of Stream Name (0 = wildcard)
     uint32_t sequence;       // Monotonic packet sequence number
     uint32_t timestamp;      // Sample clock timestamp (mod 2^32)
     uint32_t sampleRate;     // 44100 / 48000 / 96000
@@ -52,7 +72,7 @@ struct DiscoveryBeacon {
 };
 #pragma pack(pop)
 
-static_assert(sizeof(FrameHeader) == 24, "FrameHeader must stay tightly packed (24 bytes)");
+static_assert(sizeof(FrameHeader) == 28, "FrameHeader must stay tightly packed (28 bytes)");
 static_assert(sizeof(DiscoveryBeacon) == 68, "DiscoveryBeacon must be 68 bytes");
 
 inline bool isHeaderValid(const FrameHeader& hdr) noexcept {

@@ -200,11 +200,11 @@ namespace lanbridge {
 
 static constexpr uint32_t kMagic = 0x424E414Cu; // "LANB"
 static constexpr uint32_t kBeaconMagic = 0x4E43424Cu; // "LBCN" discovery beacon
-static constexpr uint8_t  kProtocolVersion = 2;
+static constexpr uint8_t  kProtocolVersion = 3;
 static constexpr uint16_t kDefaultPort = ${config.port};
 static constexpr uint16_t kDiscoveryPort = ${Math.min(65535, config.port + 1)};
 static constexpr const char* kDefaultMulticast = "${config.targetHost}";
-static constexpr uint16_t kMaxUdpPayload = 1440; // MTU-safe with optional 16-byte AEAD tag
+static constexpr uint16_t kMaxUdpPayload = 1436; // MTU-safe with 28-byte header + 16-byte AEAD tag
 
 enum class CodecId : uint8_t {
     PCM24 = 0, // Uncompressed 24-bit signed int (Lossless)
@@ -222,13 +222,33 @@ enum class PacketFlags : uint8_t {
     Encrypted = 1 << 4,
 };
 
+// Case-insensitive FNV-1a 32-bit hash for routing/filtering by Stream Name.
+// Returns 0 for empty string or "*" (wildcard: receiver accepts any stream).
+inline uint32_t hashStreamName(const char* name) noexcept {
+    if (name == nullptr) return 0;
+    while (*name == ' ' || *name == '\\t') ++name;
+    if (*name == '\\0' || (name[0] == '*' && (name[1] == '\\0' || name[1] == ' ')))
+        return 0;
+
+    uint32_t hash = 2166136261u;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(name); *p != 0; ++p) {
+        unsigned char c = *p;
+        if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c + 32);
+        hash ^= static_cast<uint32_t>(c);
+        hash *= 16777619u;
+    }
+    // Never return 0 for a real named stream
+    return hash == 0 ? 1u : hash;
+}
+
 #pragma pack(push, 1)
 struct FrameHeader {
     uint32_t magic;          // kMagic ("LANB")
-    uint8_t  version;        // kProtocolVersion
+    uint8_t  version;        // kProtocolVersion (3)
     uint8_t  codec;          // static_cast<uint8_t>(CodecId)
     uint8_t  channels;       // 1, 2, or 4
     uint8_t  flags;          // PacketFlags bitmask
+    uint32_t streamId;       // FNV-1a hash of Stream Name (0 = wildcard)
     uint32_t sequence;       // Monotonic packet sequence number
     uint32_t timestamp;      // Sample clock timestamp (mod 2^32)
     uint32_t sampleRate;     // 44100 / 48000 / 96000
@@ -247,7 +267,7 @@ struct DiscoveryBeacon {
 };
 #pragma pack(pop)
 
-static_assert(sizeof(FrameHeader) == 24, "FrameHeader must stay tightly packed (24 bytes)");
+static_assert(sizeof(FrameHeader) == 28, "FrameHeader must stay tightly packed (28 bytes)");
 static_assert(sizeof(DiscoveryBeacon) == 68, "DiscoveryBeacon must be 68 bytes");
 
 inline bool isHeaderValid(const FrameHeader& hdr) noexcept {
@@ -827,6 +847,8 @@ public:
     uint64_t getBytesTransferred() const noexcept { return bytesTransferred_.load(std::memory_order_relaxed); }
     uint64_t getOverruns() const noexcept { return overruns_.load(std::memory_order_relaxed); }
     uint64_t getDroppedPackets() const noexcept { return droppedPackets_.load(std::memory_order_relaxed); }
+    uint64_t getIgnoredPackets() const noexcept { return ignoredPackets_.load(std::memory_order_relaxed); }
+    uint32_t getActiveStreamId() const noexcept { return streamId_.load(std::memory_order_relaxed); }
     int getFifoReadySamples() const noexcept { return fifo_.getNumReady(); }
     int getFifoCapacitySamples() const noexcept { return kRingCapacitySamples; }
     juce::String getActiveHost() const { return activeHost_; }
@@ -865,10 +887,12 @@ private:
 
     std::atomic<bool> active_ { false };
     std::atomic<bool> isSenderAtomic_ { true };
+    std::atomic<uint32_t> streamId_ { 0 };
     std::atomic<uint64_t> packetsTransferred_ { 0 };
     std::atomic<uint64_t> bytesTransferred_ { 0 };
     std::atomic<uint64_t> overruns_ { 0 };
     std::atomic<uint64_t> droppedPackets_ { 0 };
+    std::atomic<uint64_t> ignoredPackets_ { 0 };
 };
 
 } // namespace lanbridge
@@ -910,6 +934,7 @@ void UdpAudioTransport::startSender(const TransportConfig& cfg) {
     stopTransport();
     activeHost_ = cfg.host.trim().isNotEmpty() ? cfg.host.trim() : "239.255.10.10";
     streamName_ = cfg.streamName.trim().isNotEmpty() ? cfg.streamName.trim() : "Reaper Master";
+    streamId_.store(hashStreamName(streamName_.toRawUTF8()), std::memory_order_relaxed);
     activePort_ = cfg.port;
     framesPerPacket_ = (std::max)(32, (std::min)(512, cfg.framesPerPacket));
     jitterPackets_ = (std::max)(0, (std::min)(8, cfg.jitterPackets));
@@ -929,6 +954,7 @@ void UdpAudioTransport::startSender(const TransportConfig& cfg) {
     bytesTransferred_.store(0, std::memory_order_relaxed);
     overruns_.store(0, std::memory_order_relaxed);
     droppedPackets_.store(0, std::memory_order_relaxed);
+    ignoredPackets_.store(0, std::memory_order_relaxed);
 
     socket_ = std::make_unique<juce::DatagramSocket>(false);
     socket_->setEnablePortReuse(true);
@@ -962,7 +988,8 @@ void UdpAudioTransport::startSender(const TransportConfig& cfg) {
 void UdpAudioTransport::startReceiver(const TransportConfig& cfg) {
     stopTransport();
     activeHost_ = cfg.host.trim().isNotEmpty() ? cfg.host.trim() : "239.255.10.10";
-    streamName_ = cfg.streamName.trim().isNotEmpty() ? cfg.streamName.trim() : "Reaper Master";
+    streamName_ = cfg.streamName.trim(); // Empty or "*" accepts any stream
+    streamId_.store(hashStreamName(streamName_.toRawUTF8()), std::memory_order_relaxed);
     activePort_ = cfg.port;
     framesPerPacket_ = (std::max)(32, (std::min)(512, cfg.framesPerPacket));
     jitterPackets_ = (std::max)(0, (std::min)(8, cfg.jitterPackets));
@@ -982,6 +1009,7 @@ void UdpAudioTransport::startReceiver(const TransportConfig& cfg) {
     bytesTransferred_.store(0, std::memory_order_relaxed);
     overruns_.store(0, std::memory_order_relaxed);
     droppedPackets_.store(0, std::memory_order_relaxed);
+    ignoredPackets_.store(0, std::memory_order_relaxed);
 
     socket_ = std::make_unique<juce::DatagramSocket>(false);
     socket_->setEnablePortReuse(true);
@@ -1094,6 +1122,7 @@ void UdpAudioTransport::run() {
                 hdr.codec = static_cast<uint8_t>(settings.codec);
                 hdr.channels = settings.channels;
                 hdr.flags = flags;
+                hdr.streamId = streamId_.load(std::memory_order_relaxed);
                 hdr.sequence = sequence_++;
                 hdr.timestamp = timestamp_;
                 hdr.sampleRate = settings.sampleRate;
@@ -1123,6 +1152,13 @@ void UdpAudioTransport::run() {
             FrameHeader hdr {};
             std::memcpy(&hdr, packet.data(), sizeof(FrameHeader));
             if (!isHeaderValid(hdr)) continue;
+
+            // Filter incoming audio strictly by Stream Name ID (0 = wildcard: accept any)
+            const uint32_t expectedId = streamId_.load(std::memory_order_relaxed);
+            if (expectedId != 0 && hdr.streamId != expectedId) {
+                ignoredPackets_.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
 
             if (lastRxSequence_ > 0 && hdr.sequence > lastRxSequence_ + 1) {
                 const uint32_t lost = hdr.sequence - lastRxSequence_ - 1;
@@ -1229,9 +1265,9 @@ private:
     lanbridge::TransportConfig buildTransportConfig() const;
 
     mutable std::mutex settingsMutex_;
-    juce::String targetHost_ { "239.255.10.10" };
-    int targetPort_ = 49160;
-    juce::String streamName_ { "Reaper Master" };
+    juce::String targetHost_ { "${config.targetHost}" };
+    int targetPort_ = ${config.port};
+    juce::String streamName_ { "${config.streamName.replace(/["\\]/g, '')}" };
     juce::String pskKey_ { "" };
 
     std::atomic<double> currentSampleRate_ { 48000.0 };
@@ -1370,11 +1406,13 @@ lanbridge::TransportConfig ${targetName}AudioProcessor::buildTransportConfig() c
 void ${targetName}AudioProcessor::applyNetworkSettings(const juce::String& host, int port,
                                                    const juce::String& streamName,
                                                    const juce::String& psk) {
+    const bool isTx = apvts.getRawParameterValue("mode")->load() < 0.5f;
     {
         std::lock_guard<std::mutex> lock(settingsMutex_);
         targetHost_ = host.trim().isNotEmpty() ? host.trim() : "239.255.10.10";
         targetPort_ = juce::jlimit(1024, 65535, port);
-        streamName_ = streamName.trim().isNotEmpty() ? streamName.trim() : "Reaper Master";
+        const auto trimmedName = streamName.trim();
+        streamName_ = isTx ? (trimmedName.isNotEmpty() ? trimmedName : "Reaper Master") : trimmedName;
         pskKey_ = psk;
         apvts.state.setProperty("targetHost", targetHost_, nullptr);
         apvts.state.setProperty("targetPort", targetPort_, nullptr);
@@ -1651,7 +1689,7 @@ ${targetName}AudioProcessorEditor::${targetName}AudioProcessorEditor(${targetNam
     portEditor_.setText(juce::String(processor_.getTargetPort()), false);
     addAndMakeVisible(portEditor_);
 
-    styleDarkEditor(nameEditor_, "Reaper Master");
+    styleDarkEditor(nameEditor_, "Name (* = any RX)");
     nameEditor_.setText(processor_.getStreamName(), false);
     addAndMakeVisible(nameEditor_);
 
@@ -1808,7 +1846,12 @@ void ${targetName}AudioProcessorEditor::applyNetworkFromUi() {
         nameEditor_.getText(),
         pskEditor_.getText()
     );
-    feedbackText_ = "Applied: " + processor_.transport.getActiveHost() + ":" + juce::String(processor_.transport.getActivePort());
+    const uint32_t sid = processor_.transport.getActiveStreamId();
+    const juce::String idTag = sid == 0
+        ? "ANY *"
+        : "#" + juce::String::toHexString(static_cast<juce::int64>(sid)).paddedLeft('0', 8).toUpperCase();
+    feedbackText_ = "Applied: " + processor_.transport.getActiveHost() + ":"
+        + juce::String(processor_.transport.getActivePort()) + " [" + idTag + "]";
     feedbackTimer_ = 90;
     repaint();
 }
@@ -1889,13 +1932,18 @@ void ${targetName}AudioProcessorEditor::paint(juce::Graphics& g) {
 
     const bool running = processor_.isStreamRunning();
     const bool isTx = processor_.apvts.getRawParameterValue("mode")->load() < 0.5f;
+    const uint32_t activeId = processor_.transport.getActiveStreamId();
+    const juce::String idBadge = activeId == 0
+        ? "ANY *"
+        : processor_.getStreamName() + " #"
+            + juce::String::toHexString(static_cast<juce::int64>(activeId)).paddedLeft('0', 8).toUpperCase();
     g.setColour(running ? (isTx ? kAccent : kGreen) : kRed);
     g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
     const juce::String statusText = running
-        ? (isTx ? "TX ACTIVE  ->  " : "RX ACTIVE  <-  ")
+        ? (isTx ? "TX [" : "RX [") + idBadge + (isTx ? "] -> " : "] <- ")
             + processor_.transport.getActiveHost() + ":" + juce::String(processor_.transport.getActivePort())
         : "STOPPED";
-    g.drawText(statusText, 20, 33, 390, 16, juce::Justification::left);
+    g.drawText(statusText, 20, 33, 392, 16, juce::Justification::left);
 
     // Card 1: Network & Routing
     g.setColour(kBgPanel);
@@ -1912,10 +1960,10 @@ void ${targetName}AudioProcessorEditor::paint(juce::Graphics& g) {
     g.drawText("This PC LAN IP: " + localIpText_, 320, 80, 364, 20, juce::Justification::right);
 
     g.setColour(kTextDim);
-    g.drawText("Destination / Multicast IP", 36, 104, 200, 14, juce::Justification::left);
-    g.drawText("UDP Port", 244, 104, 90, 14, juce::Justification::left);
-    g.drawText("Stream Name", 342, 104, 140, 14, juce::Justification::left);
-    g.drawText("PSK Key (optional)", 490, 104, 120, 14, juce::Justification::left);
+    g.drawText("Destination / Multicast IP", 36, 104, 186, 14, juce::Justification::left);
+    g.drawText("UDP Port", 230, 104, 76, 14, juce::Justification::left);
+    g.drawText("Stream Name / Filter (*=any)", 314, 104, 168, 14, juce::Justification::left);
+    g.drawText("PSK Key (optional)", 490, 104, 124, 14, juce::Justification::left);
     g.drawText("Auto-Discovered LAN Streams", 36, 158, 260, 14, juce::Justification::left);
 
     if (feedbackTimer_ > 0 && feedbackText_.isNotEmpty()) {
@@ -2006,12 +2054,13 @@ void ${targetName}AudioProcessorEditor::paint(juce::Graphics& g) {
          / static_cast<float>(processor_.transport.getFifoCapacitySamples())) * 100.0f);
     const juce::String telemetry =
         "Pkts: " + juce::String(processor_.transport.getPacketsTransferred())
-        + "   |   Rate: " + juce::String(liveKbps_, 0) + " kbps"
-        + "   |   Lost: " + juce::String(processor_.transport.getDroppedPackets())
-        + "   |   Overruns: " + juce::String(processor_.transport.getOverruns())
-        + "   |   FIFO: " + juce::String(fifoPct) + "%"
-        + "   |   Est. Latency: " + juce::String(processor_.getEstimatedLatencyMs(), 2) + " ms"
-        + "   |   SR: " + juce::String(processor_.getCurrentSampleRate() / 1000.0, 1) + " kHz";
+        + "  |  " + juce::String(liveKbps_, 0) + " kbps"
+        + "  |  Lost: " + juce::String(processor_.transport.getDroppedPackets())
+        + "  |  Ignored: " + juce::String(processor_.transport.getIgnoredPackets())
+        + "  |  Ovr: " + juce::String(processor_.transport.getOverruns())
+        + "  |  FIFO: " + juce::String(fifoPct) + "%"
+        + "  |  Lat: " + juce::String(processor_.getEstimatedLatencyMs(), 2) + " ms"
+        + "  |  " + juce::String(processor_.getCurrentSampleRate() / 1000.0, 1) + " kHz";
 
     g.setColour(kTextMuted);
     g.setFont(juce::FontOptions(11.0f));
@@ -2025,9 +2074,9 @@ void ${targetName}AudioProcessorEditor::resized() {
     startStopButton_.setBounds(620, 13, 80, 30);
 
     // Network row
-    hostEditor_.setBounds(36, 121, 200, 28);
-    portEditor_.setBounds(244, 121, 90, 28);
-    nameEditor_.setBounds(342, 121, 140, 28);
+    hostEditor_.setBounds(36, 121, 186, 28);
+    portEditor_.setBounds(230, 121, 76, 28);
+    nameEditor_.setBounds(314, 121, 168, 28);
     pskEditor_.setBounds(490, 121, 124, 28);
     applyButton_.setBounds(622, 121, 62, 28);
     discoveredBox_.setBounds(36, 176, 648, 28);
@@ -2084,6 +2133,7 @@ OBS_MODULE_USE_DEFAULT_LOCALE("obs-lanbridge", "en-US")
 
 #define LANB_MAGIC 0x424E414Cu
 #define LBCN_MAGIC 0x4E43424Cu
+#define LANB_VERSION 3
 #define LANB_FLAG_ENCRYPTED 0x10
 
 #pragma pack(push, 1)
@@ -2093,6 +2143,7 @@ typedef struct lanb_header {
     uint8_t  codec;
     uint8_t  channels;
     uint8_t  flags;
+    uint32_t stream_id;
     uint32_t sequence;
     uint32_t timestamp;
     uint32_t sample_rate;
@@ -2115,10 +2166,12 @@ struct lanbridge_source {
     obs_source_t *source;
     pthread_t thread;
     volatile bool active;
+    volatile uint32_t expected_stream_id;
     int sock;
     uint16_t port;
     uint32_t last_seq;
     char multicast_ip[64];
+    char stream_name[64];
     char psk[64];
 #if defined(LANBRIDGE_HAS_OPUS)
     OpusDecoder *opus_dec;
@@ -2126,6 +2179,24 @@ struct lanbridge_source {
     uint8_t opus_ch;
 #endif
 };
+
+/* Case-insensitive FNV-1a 32-bit hash matching lanbridge::hashStreamName.
+ * Returns 0 for empty string or "*" (wildcard: accept any stream). */
+static uint32_t lanb_hash_stream_name(const char *name) {
+    if (!name) return 0;
+    while (*name == ' ' || *name == '\\t') ++name;
+    if (*name == '\\0' || (name[0] == '*' && (name[1] == '\\0' || name[1] == ' ')))
+        return 0;
+
+    uint32_t hash = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)name; *p != 0; ++p) {
+        unsigned char c = *p;
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);
+        hash ^= (uint32_t)c;
+        hash *= 16777619u;
+    }
+    return hash == 0 ? 1u : hash;
+}
 
 static void lanb_xor_decrypt(uint8_t *data, size_t len, uint32_t seq, const char *psk) {
     uint64_t state = 0x9e3779b97f4a7c15ULL ^ (uint64_t)seq;
@@ -2149,11 +2220,19 @@ static void *lanbridge_rx_thread(void *data) {
             continue;
 
         const lanb_header_t *hdr = (const lanb_header_t *)buf;
-        if (hdr->magic != LANB_MAGIC || hdr->channels == 0 || hdr->channels > 4)
+        if (hdr->magic != LANB_MAGIC || hdr->version != LANB_VERSION
+            || hdr->channels == 0 || hdr->channels > 4)
+            continue;
+
+        uint32_t expected_id = ctx->expected_stream_id;
+        if (expected_id != 0 && hdr->stream_id != expected_id)
             continue;
 
         uint8_t *payload = buf + sizeof(lanb_header_t);
         size_t payload_len = hdr->payload_bytes;
+        if ((size_t)n < sizeof(lanb_header_t) + payload_len)
+            continue;
+
         uint32_t frames = hdr->num_frames;
         if (frames > 1024) frames = 1024;
 
@@ -2236,6 +2315,7 @@ static obs_properties_t *lanb_properties(void *unused) {
     obs_properties_t *props = obs_properties_create();
     obs_properties_add_text(props, "host", "Multicast / Sender IP", OBS_TEXT_DEFAULT);
     obs_properties_add_int(props, "port", "UDP Port", 1024, 65535, 1);
+    obs_properties_add_text(props, "stream_name", "Stream Name Filter (empty or * = any)", OBS_TEXT_DEFAULT);
     obs_properties_add_text(props, "psk", "Optional Encryption Key (PSK)", OBS_TEXT_PASSWORD);
     return props;
 }
@@ -2243,7 +2323,17 @@ static obs_properties_t *lanb_properties(void *unused) {
 static void lanb_defaults(obs_data_t *settings) {
     obs_data_set_default_string(settings, "host", "${config.targetHost}");
     obs_data_set_default_int(settings, "port", ${config.port});
+    obs_data_set_default_string(settings, "stream_name", "");
     obs_data_set_default_string(settings, "psk", "");
+}
+
+static void lanb_update(void *data, obs_data_t *settings) {
+    struct lanbridge_source *ctx = data;
+    snprintf(ctx->stream_name, sizeof(ctx->stream_name), "%s",
+             obs_data_get_string(settings, "stream_name"));
+    ctx->expected_stream_id = lanb_hash_stream_name(ctx->stream_name);
+    snprintf(ctx->psk, sizeof(ctx->psk), "%s",
+             obs_data_get_string(settings, "psk"));
 }
 
 static void *lanb_create(obs_data_t *settings, obs_source_t *source) {
@@ -2252,6 +2342,9 @@ static void *lanb_create(obs_data_t *settings, obs_source_t *source) {
     ctx->port = (uint16_t)obs_data_get_int(settings, "port");
     snprintf(ctx->multicast_ip, sizeof(ctx->multicast_ip), "%s",
              obs_data_get_string(settings, "host"));
+    snprintf(ctx->stream_name, sizeof(ctx->stream_name), "%s",
+             obs_data_get_string(settings, "stream_name"));
+    ctx->expected_stream_id = lanb_hash_stream_name(ctx->stream_name);
     snprintf(ctx->psk, sizeof(ctx->psk), "%s",
              obs_data_get_string(settings, "psk"));
 
@@ -2293,6 +2386,7 @@ static struct obs_source_info lanbridge_source_info = {
     .get_name = lanb_get_name,
     .create = lanb_create,
     .destroy = lanb_destroy,
+    .update = lanb_update,
     .get_properties = lanb_properties,
     .get_defaults = lanb_defaults,
 };

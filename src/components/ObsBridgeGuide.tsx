@@ -238,8 +238,11 @@ export function ObsBridgeGuide({ config, metrics }: ObsBridgeGuideProps) {
               <p className="text-xs text-[#9aa3b2]">
                 Після перезапуску OBS натисніть «+» у панелі Sources → оберіть{' '}
                 <strong className="text-[#e6e9ef]">{config.pluginName} Audio Input</strong>, вкажіть
-                IP <code className="font-mono text-[#e6e9ef]">{config.targetHost}</code> і порт{' '}
-                <code className="font-mono text-[#e6e9ef]">{config.port}</code>.
+                IP <code className="font-mono text-[#e6e9ef]">{config.targetHost}</code>, порт{' '}
+                <code className="font-mono text-[#e6e9ef]">{config.port}</code> та за потреби{' '}
+                <strong className="text-[#e6e9ef]">Stream Name Filter</strong>{' '}
+                (наприклад, <code className="font-mono text-[#e6e9ef]">{config.streamName || 'Reaper Master'}</code>;
+                пусто або <code className="font-mono text-[#e6e9ef]">*</code> — приймати будь-який потік).
                 {config.enableEncryption && (
                   <>
                     {' '}

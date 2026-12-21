@@ -34,6 +34,7 @@ OBS_MODULE_USE_DEFAULT_LOCALE("obs-lanbridge", "en-US")
 
 #define LANB_MAGIC 0x424E414Cu
 #define LBCN_MAGIC 0x4E43424Cu
+#define LANB_VERSION 3
 #define LANB_FLAG_ENCRYPTED 0x10
 
 #pragma pack(push, 1)
@@ -43,6 +44,7 @@ typedef struct lanb_header {
     uint8_t  codec;
     uint8_t  channels;
     uint8_t  flags;
+    uint32_t stream_id;
     uint32_t sequence;
     uint32_t timestamp;
     uint32_t sample_rate;
@@ -65,10 +67,12 @@ struct lanbridge_source {
     obs_source_t *source;
     pthread_t thread;
     volatile bool active;
+    volatile uint32_t expected_stream_id;
     int sock;
     uint16_t port;
     uint32_t last_seq;
     char multicast_ip[64];
+    char stream_name[64];
     char psk[64];
 #if defined(LANBRIDGE_HAS_OPUS)
     OpusDecoder *opus_dec;
@@ -76,6 +80,24 @@ struct lanbridge_source {
     uint8_t opus_ch;
 #endif
 };
+
+/* Case-insensitive FNV-1a 32-bit hash matching lanbridge::hashStreamName.
+ * Returns 0 for empty string or "*" (wildcard: accept any stream). */
+static uint32_t lanb_hash_stream_name(const char *name) {
+    if (!name) return 0;
+    while (*name == ' ' || *name == '\t') ++name;
+    if (*name == '\0' || (name[0] == '*' && (name[1] == '\0' || name[1] == ' ')))
+        return 0;
+
+    uint32_t hash = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)name; *p != 0; ++p) {
+        unsigned char c = *p;
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);
+        hash ^= (uint32_t)c;
+        hash *= 16777619u;
+    }
+    return hash == 0 ? 1u : hash;
+}
 
 static void lanb_xor_decrypt(uint8_t *data, size_t len, uint32_t seq, const char *psk) {
     uint64_t state = 0x9e3779b97f4a7c15ULL ^ (uint64_t)seq;
@@ -99,11 +121,19 @@ static void *lanbridge_rx_thread(void *data) {
             continue;
 
         const lanb_header_t *hdr = (const lanb_header_t *)buf;
-        if (hdr->magic != LANB_MAGIC || hdr->channels == 0 || hdr->channels > 4)
+        if (hdr->magic != LANB_MAGIC || hdr->version != LANB_VERSION
+            || hdr->channels == 0 || hdr->channels > 4)
+            continue;
+
+        uint32_t expected_id = ctx->expected_stream_id;
+        if (expected_id != 0 && hdr->stream_id != expected_id)
             continue;
 
         uint8_t *payload = buf + sizeof(lanb_header_t);
         size_t payload_len = hdr->payload_bytes;
+        if ((size_t)n < sizeof(lanb_header_t) + payload_len)
+            continue;
+
         uint32_t frames = hdr->num_frames;
         if (frames > 1024) frames = 1024;
 
@@ -186,6 +216,7 @@ static obs_properties_t *lanb_properties(void *unused) {
     obs_properties_t *props = obs_properties_create();
     obs_properties_add_text(props, "host", "Multicast / Sender IP", OBS_TEXT_DEFAULT);
     obs_properties_add_int(props, "port", "UDP Port", 1024, 65535, 1);
+    obs_properties_add_text(props, "stream_name", "Stream Name Filter (empty or * = any)", OBS_TEXT_DEFAULT);
     obs_properties_add_text(props, "psk", "Optional Encryption Key (PSK)", OBS_TEXT_PASSWORD);
     return props;
 }
@@ -193,7 +224,17 @@ static obs_properties_t *lanb_properties(void *unused) {
 static void lanb_defaults(obs_data_t *settings) {
     obs_data_set_default_string(settings, "host", "239.255.10.10");
     obs_data_set_default_int(settings, "port", 49160);
+    obs_data_set_default_string(settings, "stream_name", "");
     obs_data_set_default_string(settings, "psk", "");
+}
+
+static void lanb_update(void *data, obs_data_t *settings) {
+    struct lanbridge_source *ctx = data;
+    snprintf(ctx->stream_name, sizeof(ctx->stream_name), "%s",
+             obs_data_get_string(settings, "stream_name"));
+    ctx->expected_stream_id = lanb_hash_stream_name(ctx->stream_name);
+    snprintf(ctx->psk, sizeof(ctx->psk), "%s",
+             obs_data_get_string(settings, "psk"));
 }
 
 static void *lanb_create(obs_data_t *settings, obs_source_t *source) {
@@ -202,6 +243,9 @@ static void *lanb_create(obs_data_t *settings, obs_source_t *source) {
     ctx->port = (uint16_t)obs_data_get_int(settings, "port");
     snprintf(ctx->multicast_ip, sizeof(ctx->multicast_ip), "%s",
              obs_data_get_string(settings, "host"));
+    snprintf(ctx->stream_name, sizeof(ctx->stream_name), "%s",
+             obs_data_get_string(settings, "stream_name"));
+    ctx->expected_stream_id = lanb_hash_stream_name(ctx->stream_name);
     snprintf(ctx->psk, sizeof(ctx->psk), "%s",
              obs_data_get_string(settings, "psk"));
 
@@ -243,6 +287,7 @@ static struct obs_source_info lanbridge_source_info = {
     .get_name = lanb_get_name,
     .create = lanb_create,
     .destroy = lanb_destroy,
+    .update = lanb_update,
     .get_properties = lanb_properties,
     .get_defaults = lanb_defaults,
 };
