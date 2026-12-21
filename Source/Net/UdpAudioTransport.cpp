@@ -23,57 +23,126 @@ UdpAudioTransport::~UdpAudioTransport() {
     stopTransport();
 }
 
-void UdpAudioTransport::startSender(const juce::String& targetHost, uint16_t port,
-                                    const CodecSettings& codec, bool enableDscpQoS,
-                                    const char* pskOrNull) {
+bool UdpAudioTransport::isMulticastIp(const juce::String& ip) {
+    const auto parts = juce::StringArray::fromTokens(ip.trim(), ".", "");
+    if (parts.size() != 4) return false;
+    const int firstOctet = parts[0].getIntValue();
+    return firstOctet >= 224 && firstOctet <= 239;
+}
+
+void UdpAudioTransport::startSender(const TransportConfig& cfg) {
     stopTransport();
-    targetHost_ = targetHost;
-    port_ = port;
+    activeHost_ = cfg.host.trim().isNotEmpty() ? cfg.host.trim() : "239.255.10.10";
+    streamName_ = cfg.streamName.trim().isNotEmpty() ? cfg.streamName.trim() : "Reaper Master";
+    activePort_ = cfg.port;
+    framesPerPacket_ = (std::max)(32, (std::min)(512, cfg.framesPerPacket));
+    jitterPackets_ = (std::max)(0, (std::min)(8, cfg.jitterPackets));
+    enableDiscovery_ = cfg.enableDiscovery;
+    enableAsrc_ = cfg.enableAsrc;
     isSender_ = true;
-    codec_.configure(codec);
-    cipher_.setPassphrase(pskOrNull);
+    isSenderAtomic_.store(true, std::memory_order_relaxed);
+
+    codec_.configure(cfg.codec);
+    cipher_.setPassphrase(cfg.psk.isNotEmpty() ? cfg.psk.toRawUTF8() : nullptr);
+
     fifo_.reset();
     sequence_ = 0;
     timestamp_ = 0;
     lastBeaconMs_ = 0;
+    packetsTransferred_.store(0, std::memory_order_relaxed);
+    bytesTransferred_.store(0, std::memory_order_relaxed);
+    overruns_.store(0, std::memory_order_relaxed);
+    droppedPackets_.store(0, std::memory_order_relaxed);
 
-    socket_.bindToPort(0);
-    if (enableDscpQoS) {
-        const int tos = 0xB8; // DSCP EF (46) for real-time audio priority
-        setsockopt(socket_.getRawSocketHandle(), IPPROTO_IP, IP_TOS,
-                   reinterpret_cast<const char*>(&tos), sizeof(tos));
+    socket_ = std::make_unique<juce::DatagramSocket>(false);
+    socket_->setEnablePortReuse(true);
+    socket_->bindToPort(0);
+
+    const auto rawSock = socket_->getRawSocketHandle();
+    if (rawSock >= 0) {
+        if (cfg.enableDscpQoS) {
+            const int tos = 0xB8; // DSCP EF (46)
+#if defined(_WIN32)
+            setsockopt(static_cast<SOCKET>(rawSock), IPPROTO_IP, IP_TOS,
+                       reinterpret_cast<const char*>(&tos), sizeof(tos));
+#else
+            setsockopt(rawSock, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+#endif
+        }
+        // Multicast TTL=2 keeps stream strictly inside local LAN subnets
+        const int ttl = 2;
+#if defined(_WIN32)
+        setsockopt(static_cast<SOCKET>(rawSock), IPPROTO_IP, IP_MULTICAST_TTL,
+                   reinterpret_cast<const char*>(&ttl), sizeof(ttl));
+#else
+        setsockopt(rawSock, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
+#endif
     }
 
-    active_.store(true);
+    active_.store(true, std::memory_order_relaxed);
     startThread(juce::Thread::Priority::highest);
 }
 
-void UdpAudioTransport::startReceiver(const juce::String& bindHost, uint16_t port,
-                                      int jitterPackets, const char* pskOrNull) {
+void UdpAudioTransport::startReceiver(const TransportConfig& cfg) {
     stopTransport();
-    targetHost_ = bindHost;
-    port_ = port;
+    activeHost_ = cfg.host.trim().isNotEmpty() ? cfg.host.trim() : "239.255.10.10";
+    streamName_ = cfg.streamName.trim().isNotEmpty() ? cfg.streamName.trim() : "Reaper Master";
+    activePort_ = cfg.port;
+    framesPerPacket_ = (std::max)(32, (std::min)(512, cfg.framesPerPacket));
+    jitterPackets_ = (std::max)(0, (std::min)(8, cfg.jitterPackets));
+    enableDiscovery_ = cfg.enableDiscovery;
+    enableAsrc_ = cfg.enableAsrc;
     isSender_ = false;
-    jitterPackets_ = jitterPackets;
-    cipher_.setPassphrase(pskOrNull);
-    drift_.prepare(2, 64 * (std::max)(1, jitterPackets));
+    isSenderAtomic_.store(false, std::memory_order_relaxed);
+
+    codec_.configure(cfg.codec);
+    cipher_.setPassphrase(cfg.psk.isNotEmpty() ? cfg.psk.toRawUTF8() : nullptr);
+    drift_.prepare((std::max)(1, static_cast<int>(cfg.codec.channels)),
+                   framesPerPacket_ * (std::max)(1, jitterPackets_));
+
     fifo_.reset();
     lastRxSequence_ = 0;
+    packetsTransferred_.store(0, std::memory_order_relaxed);
+    bytesTransferred_.store(0, std::memory_order_relaxed);
+    overruns_.store(0, std::memory_order_relaxed);
+    droppedPackets_.store(0, std::memory_order_relaxed);
 
-    socket_.bindToPort(port);
-    discoverySocket_.setEnablePortReuse(true);
-    discoverySocket_.bindToPort(kDiscoveryPort);
+    socket_ = std::make_unique<juce::DatagramSocket>(false);
+    socket_->setEnablePortReuse(true);
+    socket_->bindToPort(activePort_);
 
-    active_.store(true);
+    // Join multicast group when listening on 224.0.0.0 - 239.255.255.255
+    const auto rawSock = socket_->getRawSocketHandle();
+    if (rawSock >= 0 && isMulticastIp(activeHost_)) {
+        struct ip_mreq mreq {};
+        inet_pton(AF_INET, activeHost_.toRawUTF8(), &mreq.imr_multiaddr);
+        mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+#if defined(_WIN32)
+        setsockopt(static_cast<SOCKET>(rawSock), IPPROTO_IP, IP_ADD_MEMBERSHIP,
+                   reinterpret_cast<const char*>(&mreq), sizeof(mreq));
+#else
+        setsockopt(rawSock, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
+#endif
+    }
+
+    if (enableDiscovery_) {
+        discoverySocket_ = std::make_unique<juce::DatagramSocket>(false);
+        discoverySocket_->setEnablePortReuse(true);
+        discoverySocket_->bindToPort(kDiscoveryPort);
+    }
+
+    active_.store(true, std::memory_order_relaxed);
     startThread(juce::Thread::Priority::highest);
 }
 
 void UdpAudioTransport::stopTransport() {
-    active_.store(false);
+    active_.store(false, std::memory_order_relaxed);
     signalThreadShouldExit();
-    socket_.shutdown();
-    discoverySocket_.shutdown();
-    stopThread(500);
+    if (socket_) socket_->shutdown();
+    if (discoverySocket_) discoverySocket_->shutdown();
+    stopThread(600);
+    socket_.reset();
+    discoverySocket_.reset();
 }
 
 void UdpAudioTransport::pushAudioInterleaved(const float* data, int numFrames, int numChannels) noexcept {
@@ -104,24 +173,22 @@ int UdpAudioTransport::pullAudioInterleaved(float* dst, int numFrames, int numCh
     if (got < needed) {
         std::memset(dst + got, 0, static_cast<size_t>(needed - got) * sizeof(float));
     }
-    return got / numChannels;
+    return got / (std::max)(1, numChannels);
 }
 
 void UdpAudioTransport::run() {
     std::vector<uint8_t> packet(sizeof(FrameHeader) + kMaxUdpPayload + PacketCipher::kTagBytes, 0);
-    std::vector<float> scratch(1024 * 4, 0.0f);
-    std::vector<float> resampled(1024 * 4, 0.0f);
-    const int framesPerPacket = 64;
+    std::vector<float> scratch(2048 * 4, 0.0f);
+    std::vector<float> resampled(2048 * 4, 0.0f);
 
-    while (!threadShouldExit() && active_.load()) {
+    while (!threadShouldExit() && active_.load(std::memory_order_relaxed)) {
         if (isSender_) {
             const auto& settings = codec_.getSettings();
-            const int samplesNeeded = framesPerPacket * settings.channels;
+            const int samplesNeeded = framesPerPacket_ * settings.channels;
 
-            // Periodic LAN auto-discovery beacon (every 2 seconds)
             const int64_t now = juce::Time::currentTimeMillis();
-            if (true && now - lastBeaconMs_ > 2000) {
-                discovery_.sendBeacon("Reaper Master", port_, settings.codec, settings.channels, settings.sampleRate);
+            if (enableDiscovery_ && now - lastBeaconMs_ > 2000) {
+                discovery_.sendBeacon(streamName_, activePort_, settings.codec, settings.channels, settings.sampleRate);
                 lastBeaconMs_ = now;
             }
 
@@ -130,10 +197,10 @@ void UdpAudioTransport::run() {
                 continue;
             }
 
-            pullAudioInterleaved(scratch.data(), framesPerPacket, settings.channels);
+            pullAudioInterleaved(scratch.data(), framesPerPacket_, settings.channels);
 
             size_t encodedBytes = codec_.encode(
-                scratch.data(), framesPerPacket,
+                scratch.data(), framesPerPacket_,
                 packet.data() + sizeof(FrameHeader),
                 kMaxUdpPayload
             );
@@ -154,28 +221,33 @@ void UdpAudioTransport::run() {
                 hdr.sequence = sequence_++;
                 hdr.timestamp = timestamp_;
                 hdr.sampleRate = settings.sampleRate;
-                hdr.numFrames = static_cast<uint16_t>(framesPerPacket);
+                hdr.numFrames = static_cast<uint16_t>(framesPerPacket_);
                 hdr.payloadBytes = static_cast<uint16_t>(encodedBytes);
-                timestamp_ += static_cast<uint32_t>(framesPerPacket);
+                timestamp_ += static_cast<uint32_t>(framesPerPacket_);
 
+                const int totalBytes = static_cast<int>(sizeof(FrameHeader) + encodedBytes);
                 std::memcpy(packet.data(), &hdr, sizeof(FrameHeader));
-                socket_.write(targetHost_, port_, packet.data(),
-                              static_cast<int>(sizeof(FrameHeader) + encodedBytes));
-                packetsTransferred_.fetch_add(1, std::memory_order_relaxed);
+                if (socket_) {
+                    const int sent = socket_->write(activeHost_, activePort_, packet.data(), totalBytes);
+                    if (sent > 0) {
+                        packetsTransferred_.fetch_add(1, std::memory_order_relaxed);
+                        bytesTransferred_.fetch_add(static_cast<uint64_t>(sent), std::memory_order_relaxed);
+                    }
+                }
             }
         } else {
-            if (true) {
-                discovery_.poll(discoverySocket_);
+            if (enableDiscovery_ && discoverySocket_ && discoverySocket_->waitUntilReady(true, 0)) {
+                discovery_.poll(*discoverySocket_);
             }
-            if (!socket_.waitUntilReady(true, 10)) continue;
-            const int received = socket_.read(packet.data(), static_cast<int>(packet.size()), false);
+            if (!socket_ || !socket_->waitUntilReady(true, 10)) continue;
+
+            const int received = socket_->read(packet.data(), static_cast<int>(packet.size()), false);
             if (received < static_cast<int>(sizeof(FrameHeader))) continue;
 
             FrameHeader hdr {};
             std::memcpy(&hdr, packet.data(), sizeof(FrameHeader));
             if (!isHeaderValid(hdr)) continue;
 
-            // Sequence gap tracking + Opus PLC trigger
             if (lastRxSequence_ > 0 && hdr.sequence > lastRxSequence_ + 1) {
                 const uint32_t lost = hdr.sequence - lastRxSequence_ - 1;
                 droppedPackets_.fetch_add(lost, std::memory_order_relaxed);
@@ -189,7 +261,7 @@ void UdpAudioTransport::run() {
             size_t payloadLen = hdr.payloadBytes;
             if ((hdr.flags & static_cast<uint8_t>(PacketFlags::Encrypted)) != 0) {
                 if (!cipher_.open(packet.data() + sizeof(FrameHeader), hdr.payloadBytes, hdr.sequence, payloadLen)) {
-                    continue; // Invalid PSK tag — drop spoofed packet
+                    continue;
                 }
             }
 
@@ -202,14 +274,15 @@ void UdpAudioTransport::run() {
                 false
             );
             if (decoded > 0) {
-                if (true) {
-                    drift_.updateControl(fifo_.getNumReady() / hdr.channels);
+                if (enableAsrc_) {
+                    drift_.updateControl(fifo_.getNumReady() / (std::max)(1, static_cast<int>(hdr.channels)));
                     const int outFrames = drift_.process(scratch.data(), decoded, resampled.data(), decoded + 8);
                     pushAudioInterleaved(resampled.data(), outFrames, hdr.channels);
                 } else {
                     pushAudioInterleaved(scratch.data(), decoded, hdr.channels);
                 }
                 packetsTransferred_.fetch_add(1, std::memory_order_relaxed);
+                bytesTransferred_.fetch_add(static_cast<uint64_t>(received), std::memory_order_relaxed);
             }
         }
     }

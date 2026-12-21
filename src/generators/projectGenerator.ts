@@ -787,59 +787,86 @@ int AudioCodec::decode(const uint8_t* src, size_t srcBytes, CodecId codec,
 #include "../DSP/DriftCompensator.h"
 #include <juce_core/juce_core.h>
 #include <atomic>
+#include <memory>
 #include <vector>
 
 namespace lanbridge {
 
+struct TransportConfig {
+    juce::String host { "239.255.10.10" };
+    juce::String streamName { "Reaper Master" };
+    uint16_t port = kDefaultPort;
+    int framesPerPacket = 64;
+    int jitterPackets = 2;
+    bool enableDscpQoS = true;
+    bool enableDiscovery = true;
+    bool enableAsrc = true;
+    CodecSettings codec;
+    juce::String psk;
+};
+
 // Dedicated network worker thread decoupled from the real-time audio thread
-// via a lock-free juce::AbstractFifo ring buffer, with ASRC drift compensation,
-// optional FEC parity packets, LAN auto-discovery beacons, and PSK cipher.
+// via a lock-free juce::AbstractFifo ring buffer, with multicast join, ASRC
+// drift compensation, FEC/PLC, LAN auto-discovery beacons, and PSK cipher.
 class UdpAudioTransport : private juce::Thread {
 public:
     UdpAudioTransport();
     ~UdpAudioTransport() override;
 
-    void startSender(const juce::String& targetHost, uint16_t port,
-                     const CodecSettings& codec, bool enableDscpQoS,
-                     const char* pskOrNull);
-    void startReceiver(const juce::String& bindHost, uint16_t port,
-                       int jitterPackets, const char* pskOrNull);
+    void startSender(const TransportConfig& cfg);
+    void startReceiver(const TransportConfig& cfg);
     void stopTransport();
 
     // Real-time safe (wait-free, zero allocations)
     void pushAudioInterleaved(const float* data, int numFrames, int numChannels) noexcept;
     int  pullAudioInterleaved(float* dst, int numFrames, int numChannels) noexcept;
 
-    uint64_t getPacketsTransferred() const noexcept { return packetsTransferred_.load(); }
-    uint64_t getOverruns() const noexcept { return overruns_.load(); }
-    uint64_t getDroppedPackets() const noexcept { return droppedPackets_.load(); }
+    bool isRunning() const noexcept { return active_.load(std::memory_order_relaxed); }
+    bool isSender() const noexcept { return isSenderAtomic_.load(std::memory_order_relaxed); }
+    uint64_t getPacketsTransferred() const noexcept { return packetsTransferred_.load(std::memory_order_relaxed); }
+    uint64_t getBytesTransferred() const noexcept { return bytesTransferred_.load(std::memory_order_relaxed); }
+    uint64_t getOverruns() const noexcept { return overruns_.load(std::memory_order_relaxed); }
+    uint64_t getDroppedPackets() const noexcept { return droppedPackets_.load(std::memory_order_relaxed); }
+    int getFifoReadySamples() const noexcept { return fifo_.getNumReady(); }
+    int getFifoCapacitySamples() const noexcept { return kRingCapacitySamples; }
+    juce::String getActiveHost() const { return activeHost_; }
+    uint16_t getActivePort() const noexcept { return activePort_; }
+    int getActiveFramesPerPacket() const noexcept { return framesPerPacket_; }
     std::vector<DiscoveredStream> getDiscoveredStreams() const { return discovery_.getActiveStreams(); }
 
 private:
     void run() override;
+    static bool isMulticastIp(const juce::String& ip);
 
     static constexpr int kRingCapacitySamples = 48000;
     juce::AbstractFifo fifo_ { kRingCapacitySamples };
     std::vector<float> ringBuffer_;
 
-    juce::DatagramSocket socket_ { false };
-    juce::DatagramSocket discoverySocket_ { false };
+    std::unique_ptr<juce::DatagramSocket> socket_;
+    std::unique_ptr<juce::DatagramSocket> discoverySocket_;
     AudioCodec codec_;
     DriftCompensator drift_;
     PacketCipher cipher_;
     LanDiscovery discovery_;
 
-    juce::String targetHost_ { "${config.targetHost}" };
-    uint16_t port_ = ${config.port};
+    juce::String activeHost_ { "239.255.10.10" };
+    juce::String streamName_ { "Reaper Master" };
+    uint16_t activePort_ = kDefaultPort;
+    int framesPerPacket_ = 64;
+    int jitterPackets_ = 2;
+    bool enableDiscovery_ = true;
+    bool enableAsrc_ = true;
     bool isSender_ = true;
-    int jitterPackets_ = ${config.jitterPackets};
+
     uint32_t sequence_ = 0;
     uint32_t lastRxSequence_ = 0;
     uint32_t timestamp_ = 0;
     int64_t lastBeaconMs_ = 0;
 
     std::atomic<bool> active_ { false };
+    std::atomic<bool> isSenderAtomic_ { true };
     std::atomic<uint64_t> packetsTransferred_ { 0 };
+    std::atomic<uint64_t> bytesTransferred_ { 0 };
     std::atomic<uint64_t> overruns_ { 0 };
     std::atomic<uint64_t> droppedPackets_ { 0 };
 };
@@ -872,57 +899,126 @@ UdpAudioTransport::~UdpAudioTransport() {
     stopTransport();
 }
 
-void UdpAudioTransport::startSender(const juce::String& targetHost, uint16_t port,
-                                    const CodecSettings& codec, bool enableDscpQoS,
-                                    const char* pskOrNull) {
+bool UdpAudioTransport::isMulticastIp(const juce::String& ip) {
+    const auto parts = juce::StringArray::fromTokens(ip.trim(), ".", "");
+    if (parts.size() != 4) return false;
+    const int firstOctet = parts[0].getIntValue();
+    return firstOctet >= 224 && firstOctet <= 239;
+}
+
+void UdpAudioTransport::startSender(const TransportConfig& cfg) {
     stopTransport();
-    targetHost_ = targetHost;
-    port_ = port;
+    activeHost_ = cfg.host.trim().isNotEmpty() ? cfg.host.trim() : "239.255.10.10";
+    streamName_ = cfg.streamName.trim().isNotEmpty() ? cfg.streamName.trim() : "Reaper Master";
+    activePort_ = cfg.port;
+    framesPerPacket_ = (std::max)(32, (std::min)(512, cfg.framesPerPacket));
+    jitterPackets_ = (std::max)(0, (std::min)(8, cfg.jitterPackets));
+    enableDiscovery_ = cfg.enableDiscovery;
+    enableAsrc_ = cfg.enableAsrc;
     isSender_ = true;
-    codec_.configure(codec);
-    cipher_.setPassphrase(pskOrNull);
+    isSenderAtomic_.store(true, std::memory_order_relaxed);
+
+    codec_.configure(cfg.codec);
+    cipher_.setPassphrase(cfg.psk.isNotEmpty() ? cfg.psk.toRawUTF8() : nullptr);
+
     fifo_.reset();
     sequence_ = 0;
     timestamp_ = 0;
     lastBeaconMs_ = 0;
+    packetsTransferred_.store(0, std::memory_order_relaxed);
+    bytesTransferred_.store(0, std::memory_order_relaxed);
+    overruns_.store(0, std::memory_order_relaxed);
+    droppedPackets_.store(0, std::memory_order_relaxed);
 
-    socket_.bindToPort(0);
-    if (enableDscpQoS) {
-        const int tos = 0xB8; // DSCP EF (46) for real-time audio priority
-        setsockopt(socket_.getRawSocketHandle(), IPPROTO_IP, IP_TOS,
-                   reinterpret_cast<const char*>(&tos), sizeof(tos));
+    socket_ = std::make_unique<juce::DatagramSocket>(false);
+    socket_->setEnablePortReuse(true);
+    socket_->bindToPort(0);
+
+    const auto rawSock = socket_->getRawSocketHandle();
+    if (rawSock >= 0) {
+        if (cfg.enableDscpQoS) {
+            const int tos = 0xB8; // DSCP EF (46)
+#if defined(_WIN32)
+            setsockopt(static_cast<SOCKET>(rawSock), IPPROTO_IP, IP_TOS,
+                       reinterpret_cast<const char*>(&tos), sizeof(tos));
+#else
+            setsockopt(rawSock, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+#endif
+        }
+        // Multicast TTL=2 keeps stream strictly inside local LAN subnets
+        const int ttl = 2;
+#if defined(_WIN32)
+        setsockopt(static_cast<SOCKET>(rawSock), IPPROTO_IP, IP_MULTICAST_TTL,
+                   reinterpret_cast<const char*>(&ttl), sizeof(ttl));
+#else
+        setsockopt(rawSock, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
+#endif
     }
 
-    active_.store(true);
+    active_.store(true, std::memory_order_relaxed);
     startThread(juce::Thread::Priority::highest);
 }
 
-void UdpAudioTransport::startReceiver(const juce::String& bindHost, uint16_t port,
-                                      int jitterPackets, const char* pskOrNull) {
+void UdpAudioTransport::startReceiver(const TransportConfig& cfg) {
     stopTransport();
-    targetHost_ = bindHost;
-    port_ = port;
+    activeHost_ = cfg.host.trim().isNotEmpty() ? cfg.host.trim() : "239.255.10.10";
+    streamName_ = cfg.streamName.trim().isNotEmpty() ? cfg.streamName.trim() : "Reaper Master";
+    activePort_ = cfg.port;
+    framesPerPacket_ = (std::max)(32, (std::min)(512, cfg.framesPerPacket));
+    jitterPackets_ = (std::max)(0, (std::min)(8, cfg.jitterPackets));
+    enableDiscovery_ = cfg.enableDiscovery;
+    enableAsrc_ = cfg.enableAsrc;
     isSender_ = false;
-    jitterPackets_ = jitterPackets;
-    cipher_.setPassphrase(pskOrNull);
-    drift_.prepare(${config.channels}, ${config.bufferSamples} * (std::max)(1, jitterPackets));
+    isSenderAtomic_.store(false, std::memory_order_relaxed);
+
+    codec_.configure(cfg.codec);
+    cipher_.setPassphrase(cfg.psk.isNotEmpty() ? cfg.psk.toRawUTF8() : nullptr);
+    drift_.prepare((std::max)(1, static_cast<int>(cfg.codec.channels)),
+                   framesPerPacket_ * (std::max)(1, jitterPackets_));
+
     fifo_.reset();
     lastRxSequence_ = 0;
+    packetsTransferred_.store(0, std::memory_order_relaxed);
+    bytesTransferred_.store(0, std::memory_order_relaxed);
+    overruns_.store(0, std::memory_order_relaxed);
+    droppedPackets_.store(0, std::memory_order_relaxed);
 
-    socket_.bindToPort(port);
-    discoverySocket_.setEnablePortReuse(true);
-    discoverySocket_.bindToPort(kDiscoveryPort);
+    socket_ = std::make_unique<juce::DatagramSocket>(false);
+    socket_->setEnablePortReuse(true);
+    socket_->bindToPort(activePort_);
 
-    active_.store(true);
+    // Join multicast group when listening on 224.0.0.0 - 239.255.255.255
+    const auto rawSock = socket_->getRawSocketHandle();
+    if (rawSock >= 0 && isMulticastIp(activeHost_)) {
+        struct ip_mreq mreq {};
+        inet_pton(AF_INET, activeHost_.toRawUTF8(), &mreq.imr_multiaddr);
+        mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+#if defined(_WIN32)
+        setsockopt(static_cast<SOCKET>(rawSock), IPPROTO_IP, IP_ADD_MEMBERSHIP,
+                   reinterpret_cast<const char*>(&mreq), sizeof(mreq));
+#else
+        setsockopt(rawSock, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
+#endif
+    }
+
+    if (enableDiscovery_) {
+        discoverySocket_ = std::make_unique<juce::DatagramSocket>(false);
+        discoverySocket_->setEnablePortReuse(true);
+        discoverySocket_->bindToPort(kDiscoveryPort);
+    }
+
+    active_.store(true, std::memory_order_relaxed);
     startThread(juce::Thread::Priority::highest);
 }
 
 void UdpAudioTransport::stopTransport() {
-    active_.store(false);
+    active_.store(false, std::memory_order_relaxed);
     signalThreadShouldExit();
-    socket_.shutdown();
-    discoverySocket_.shutdown();
-    stopThread(500);
+    if (socket_) socket_->shutdown();
+    if (discoverySocket_) discoverySocket_->shutdown();
+    stopThread(600);
+    socket_.reset();
+    discoverySocket_.reset();
 }
 
 void UdpAudioTransport::pushAudioInterleaved(const float* data, int numFrames, int numChannels) noexcept {
@@ -953,24 +1049,22 @@ int UdpAudioTransport::pullAudioInterleaved(float* dst, int numFrames, int numCh
     if (got < needed) {
         std::memset(dst + got, 0, static_cast<size_t>(needed - got) * sizeof(float));
     }
-    return got / numChannels;
+    return got / (std::max)(1, numChannels);
 }
 
 void UdpAudioTransport::run() {
     std::vector<uint8_t> packet(sizeof(FrameHeader) + kMaxUdpPayload + PacketCipher::kTagBytes, 0);
-    std::vector<float> scratch(1024 * 4, 0.0f);
-    std::vector<float> resampled(1024 * 4, 0.0f);
-    const int framesPerPacket = ${config.bufferSamples};
+    std::vector<float> scratch(2048 * 4, 0.0f);
+    std::vector<float> resampled(2048 * 4, 0.0f);
 
-    while (!threadShouldExit() && active_.load()) {
+    while (!threadShouldExit() && active_.load(std::memory_order_relaxed)) {
         if (isSender_) {
             const auto& settings = codec_.getSettings();
-            const int samplesNeeded = framesPerPacket * settings.channels;
+            const int samplesNeeded = framesPerPacket_ * settings.channels;
 
-            // Periodic LAN auto-discovery beacon (every 2 seconds)
             const int64_t now = juce::Time::currentTimeMillis();
-            if (${config.enableDiscovery ? 'true' : 'false'} && now - lastBeaconMs_ > 2000) {
-                discovery_.sendBeacon("${config.streamName}", port_, settings.codec, settings.channels, settings.sampleRate);
+            if (enableDiscovery_ && now - lastBeaconMs_ > 2000) {
+                discovery_.sendBeacon(streamName_, activePort_, settings.codec, settings.channels, settings.sampleRate);
                 lastBeaconMs_ = now;
             }
 
@@ -979,10 +1073,10 @@ void UdpAudioTransport::run() {
                 continue;
             }
 
-            pullAudioInterleaved(scratch.data(), framesPerPacket, settings.channels);
+            pullAudioInterleaved(scratch.data(), framesPerPacket_, settings.channels);
 
             size_t encodedBytes = codec_.encode(
-                scratch.data(), framesPerPacket,
+                scratch.data(), framesPerPacket_,
                 packet.data() + sizeof(FrameHeader),
                 kMaxUdpPayload
             );
@@ -1003,28 +1097,33 @@ void UdpAudioTransport::run() {
                 hdr.sequence = sequence_++;
                 hdr.timestamp = timestamp_;
                 hdr.sampleRate = settings.sampleRate;
-                hdr.numFrames = static_cast<uint16_t>(framesPerPacket);
+                hdr.numFrames = static_cast<uint16_t>(framesPerPacket_);
                 hdr.payloadBytes = static_cast<uint16_t>(encodedBytes);
-                timestamp_ += static_cast<uint32_t>(framesPerPacket);
+                timestamp_ += static_cast<uint32_t>(framesPerPacket_);
 
+                const int totalBytes = static_cast<int>(sizeof(FrameHeader) + encodedBytes);
                 std::memcpy(packet.data(), &hdr, sizeof(FrameHeader));
-                socket_.write(targetHost_, port_, packet.data(),
-                              static_cast<int>(sizeof(FrameHeader) + encodedBytes));
-                packetsTransferred_.fetch_add(1, std::memory_order_relaxed);
+                if (socket_) {
+                    const int sent = socket_->write(activeHost_, activePort_, packet.data(), totalBytes);
+                    if (sent > 0) {
+                        packetsTransferred_.fetch_add(1, std::memory_order_relaxed);
+                        bytesTransferred_.fetch_add(static_cast<uint64_t>(sent), std::memory_order_relaxed);
+                    }
+                }
             }
         } else {
-            if (${config.enableDiscovery ? 'true' : 'false'}) {
-                discovery_.poll(discoverySocket_);
+            if (enableDiscovery_ && discoverySocket_ && discoverySocket_->waitUntilReady(true, 0)) {
+                discovery_.poll(*discoverySocket_);
             }
-            if (!socket_.waitUntilReady(true, 10)) continue;
-            const int received = socket_.read(packet.data(), static_cast<int>(packet.size()), false);
+            if (!socket_ || !socket_->waitUntilReady(true, 10)) continue;
+
+            const int received = socket_->read(packet.data(), static_cast<int>(packet.size()), false);
             if (received < static_cast<int>(sizeof(FrameHeader))) continue;
 
             FrameHeader hdr {};
             std::memcpy(&hdr, packet.data(), sizeof(FrameHeader));
             if (!isHeaderValid(hdr)) continue;
 
-            // Sequence gap tracking + Opus PLC trigger
             if (lastRxSequence_ > 0 && hdr.sequence > lastRxSequence_ + 1) {
                 const uint32_t lost = hdr.sequence - lastRxSequence_ - 1;
                 droppedPackets_.fetch_add(lost, std::memory_order_relaxed);
@@ -1038,7 +1137,7 @@ void UdpAudioTransport::run() {
             size_t payloadLen = hdr.payloadBytes;
             if ((hdr.flags & static_cast<uint8_t>(PacketFlags::Encrypted)) != 0) {
                 if (!cipher_.open(packet.data() + sizeof(FrameHeader), hdr.payloadBytes, hdr.sequence, payloadLen)) {
-                    continue; // Invalid PSK tag — drop spoofed packet
+                    continue;
                 }
             }
 
@@ -1051,14 +1150,15 @@ void UdpAudioTransport::run() {
                 false
             );
             if (decoded > 0) {
-                if (${config.enableDriftAsrc ? 'true' : 'false'}) {
-                    drift_.updateControl(fifo_.getNumReady() / hdr.channels);
+                if (enableAsrc_) {
+                    drift_.updateControl(fifo_.getNumReady() / (std::max)(1, static_cast<int>(hdr.channels)));
                     const int outFrames = drift_.process(scratch.data(), decoded, resampled.data(), decoded + 8);
                     pushAudioInterleaved(resampled.data(), outFrames, hdr.channels);
                 } else {
                     pushAudioInterleaved(scratch.data(), decoded, hdr.channels);
                 }
                 packetsTransferred_.fetch_add(1, std::memory_order_relaxed);
+                bytesTransferred_.fetch_add(static_cast<uint64_t>(received), std::memory_order_relaxed);
             }
         }
     }
@@ -1071,6 +1171,7 @@ void UdpAudioTransport::run() {
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "Net/UdpAudioTransport.h"
 #include <atomic>
+#include <mutex>
 
 class ${targetName}AudioProcessor : public juce::AudioProcessor {
 public:
@@ -1099,6 +1200,23 @@ public:
     void getStateInformation(juce::MemoryBlock& destData) override;
     void setStateInformation(const void* data, int sizeInBytes) override;
 
+    // Live UI actions (thread-safe)
+    void applyNetworkSettings(const juce::String& host, int port,
+                              const juce::String& streamName, const juce::String& psk);
+    void startStream();
+    void stopStream();
+    bool isStreamRunning() const noexcept { return transport.isRunning(); }
+
+    juce::String getTargetHost() const;
+    int getTargetPort() const;
+    juce::String getStreamName() const;
+    juce::String getPskKey() const;
+    double getCurrentSampleRate() const noexcept { return currentSampleRate_.load(std::memory_order_relaxed); }
+    int getSelectedBufferSamples() const;
+    int getSelectedJitterPackets() const;
+    float getEstimatedLatencyMs() const;
+    static juce::String getLocalIpSummary();
+
     juce::AudioProcessorValueTreeState apvts;
     lanbridge::UdpAudioTransport transport;
 
@@ -1108,20 +1226,38 @@ public:
 
 private:
     juce::AudioProcessorValueTreeState::ParameterLayout createParams();
+    lanbridge::TransportConfig buildTransportConfig() const;
+
+    mutable std::mutex settingsMutex_;
+    juce::String targetHost_ { "239.255.10.10" };
+    int targetPort_ = 49160;
+    juce::String streamName_ { "Reaper Master" };
+    juce::String pskKey_ { "" };
+
+    std::atomic<double> currentSampleRate_ { 48000.0 };
+    std::atomic<int> currentChannels_ { 2 };
+    std::atomic<bool> wantRunning_ { true };
     std::vector<float> interleavedScratch_;
+
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(${targetName}AudioProcessor)
 };
 `;
 
   const processorCpp = `#include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include <algorithm>
 #include <cmath>
 
 ${targetName}AudioProcessor::${targetName}AudioProcessor()
     : AudioProcessor(BusesProperties()
         .withInput("Input", juce::AudioChannelSet::stereo(), true)
         .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
-      apvts(*this, nullptr, "PARAMS", createParams()) {}
+      apvts(*this, nullptr, "PARAMS", createParams()) {
+    apvts.state.setProperty("targetHost", targetHost_, nullptr);
+    apvts.state.setProperty("targetPort", targetPort_, nullptr);
+    apvts.state.setProperty("streamName", streamName_, nullptr);
+    apvts.state.setProperty("pskKey", pskKey_, nullptr);
+}
 
 ${targetName}AudioProcessor::~${targetName}AudioProcessor() {
     transport.stopTransport();
@@ -1129,30 +1265,152 @@ ${targetName}AudioProcessor::~${targetName}AudioProcessor() {
 
 juce::AudioProcessorValueTreeState::ParameterLayout ${targetName}AudioProcessor::createParams() {
     std::vector<std::unique_ptr<juce::RangedAudioParameter>> p;
-    p.push_back(std::make_unique<juce::AudioParameterChoice>("mode", "Mode", juce::StringArray{"TX Sender", "RX Receiver"}, ${config.role === 'tx' ? 0 : 1}));
-    p.push_back(std::make_unique<juce::AudioParameterChoice>("codec", "Codec", juce::StringArray{"PCM24", "PCM16", "FLAC", "Opus"}, ${['pcm24', 'pcm16', 'flac', 'opus'].indexOf(config.codec)}));
-    p.push_back(std::make_unique<juce::AudioParameterInt>("bitrate", "Opus Bitrate (kbps)", 64, 512, ${config.opusBitrateKbps}));
-    p.push_back(std::make_unique<juce::AudioParameterFloat>("gain", "Trim Gain (dB)", -24.0f, 12.0f, ${config.gainDb.toFixed(1)}f));
-    p.push_back(std::make_unique<juce::AudioParameterBool>("mute", "Mute Stream", ${config.mute ? 'true' : 'false'}));
-    p.push_back(std::make_unique<juce::AudioParameterBool>("fec", "Forward Error Correction", ${config.enableFec ? 'true' : 'false'}));
-    p.push_back(std::make_unique<juce::AudioParameterBool>("asrc", "Clock Drift ASRC", ${config.enableDriftAsrc ? 'true' : 'false'}));
+    p.push_back(std::make_unique<juce::AudioParameterChoice>("mode", "Mode",
+        juce::StringArray { "TX Sender", "RX Receiver" }, 0));
+    p.push_back(std::make_unique<juce::AudioParameterChoice>("codec", "Codec",
+        juce::StringArray { "PCM 24-bit", "PCM 16-bit", "FLAC", "Opus" }, 0));
+    p.push_back(std::make_unique<juce::AudioParameterChoice>("buffer", "Buffer Samples",
+        juce::StringArray { "32", "64", "128", "256", "512" }, 1));
+    p.push_back(std::make_unique<juce::AudioParameterChoice>("jitter", "Jitter Packets",
+        juce::StringArray { "0", "1", "2", "3", "4", "6" }, 2));
+    p.push_back(std::make_unique<juce::AudioParameterInt>("bitrate", "Opus Bitrate (kbps)",
+        64, 512, 256));
+    p.push_back(std::make_unique<juce::AudioParameterFloat>("gain", "Trim Gain (dB)",
+        -24.0f, 12.0f, 0.0f));
+    p.push_back(std::make_unique<juce::AudioParameterBool>("mute", "Mute Stream", false));
+    p.push_back(std::make_unique<juce::AudioParameterBool>("fec", "FEC / PLC", true));
+    p.push_back(std::make_unique<juce::AudioParameterBool>("asrc", "Clock Drift ASRC", true));
+    p.push_back(std::make_unique<juce::AudioParameterBool>("dscp", "DSCP QoS", true));
+    p.push_back(std::make_unique<juce::AudioParameterBool>("discovery", "LAN Discovery", true));
     return { p.begin(), p.end() };
+}
+
+int ${targetName}AudioProcessor::getSelectedBufferSamples() const {
+    static constexpr int kSizes[] = { 32, 64, 128, 256, 512 };
+    const int idx = juce::jlimit(0, 4, static_cast<int>(apvts.getRawParameterValue("buffer")->load()));
+    return kSizes[idx];
+}
+
+int ${targetName}AudioProcessor::getSelectedJitterPackets() const {
+    static constexpr int kCounts[] = { 0, 1, 2, 3, 4, 6 };
+    const int idx = juce::jlimit(0, 5, static_cast<int>(apvts.getRawParameterValue("jitter")->load()));
+    return kCounts[idx];
+}
+
+juce::String ${targetName}AudioProcessor::getTargetHost() const {
+    std::lock_guard<std::mutex> lock(settingsMutex_);
+    return targetHost_;
+}
+
+int ${targetName}AudioProcessor::getTargetPort() const {
+    std::lock_guard<std::mutex> lock(settingsMutex_);
+    return targetPort_;
+}
+
+juce::String ${targetName}AudioProcessor::getStreamName() const {
+    std::lock_guard<std::mutex> lock(settingsMutex_);
+    return streamName_;
+}
+
+juce::String ${targetName}AudioProcessor::getPskKey() const {
+    std::lock_guard<std::mutex> lock(settingsMutex_);
+    return pskKey_;
+}
+
+float ${targetName}AudioProcessor::getEstimatedLatencyMs() const {
+    const double sr = (std::max)(8000.0, currentSampleRate_.load(std::memory_order_relaxed));
+    const int buf = getSelectedBufferSamples();
+    const int jit = getSelectedJitterPackets();
+    const int codecIdx = static_cast<int>(apvts.getRawParameterValue("codec")->load());
+    const float bufMs = static_cast<float>((buf / sr) * 1000.0);
+    const float codecMs = codecIdx == 2 ? 0.57f : (codecIdx == 3 ? 2.5f : 0.0f);
+    return bufMs * static_cast<float>(1 + jit) + codecMs + 0.4f;
+}
+
+juce::String ${targetName}AudioProcessor::getLocalIpSummary() {
+    juce::Array<juce::IPAddress> addrs;
+    juce::IPAddress::findAllAddresses(addrs, false);
+    juce::StringArray lanIps;
+    for (const auto& ip : addrs) {
+        const auto s = ip.toString();
+        if (s != "127.0.0.1" && s.containsChar('.'))
+            lanIps.add(s);
+    }
+    if (lanIps.isEmpty()) return "127.0.0.1";
+    return lanIps.joinIntoString(", ");
+}
+
+lanbridge::TransportConfig ${targetName}AudioProcessor::buildTransportConfig() const {
+    lanbridge::TransportConfig cfg;
+    {
+        std::lock_guard<std::mutex> lock(settingsMutex_);
+        cfg.host = targetHost_;
+        cfg.port = static_cast<uint16_t>(juce::jlimit(1024, 65535, targetPort_));
+        cfg.streamName = streamName_;
+        cfg.psk = pskKey_;
+    }
+
+    cfg.framesPerPacket = getSelectedBufferSamples();
+    cfg.jitterPackets = getSelectedJitterPackets();
+    cfg.enableDscpQoS = apvts.getRawParameterValue("dscp")->load() > 0.5f;
+    cfg.enableDiscovery = apvts.getRawParameterValue("discovery")->load() > 0.5f;
+    cfg.enableAsrc = apvts.getRawParameterValue("asrc")->load() > 0.5f;
+
+    const int codecIdx = juce::jlimit(0, 3, static_cast<int>(apvts.getRawParameterValue("codec")->load()));
+    cfg.codec.codec = static_cast<lanbridge::CodecId>(codecIdx);
+    cfg.codec.sampleRate = static_cast<uint32_t>(currentSampleRate_.load(std::memory_order_relaxed));
+    cfg.codec.channels = static_cast<uint8_t>(juce::jlimit(1, 2, currentChannels_.load(std::memory_order_relaxed)));
+    cfg.codec.opusBitrateBps = static_cast<int>(apvts.getRawParameterValue("bitrate")->load()) * 1000;
+    cfg.codec.flacCompressionLevel = 1;
+    cfg.codec.enableFec = apvts.getRawParameterValue("fec")->load() > 0.5f;
+
+    return cfg;
+}
+
+void ${targetName}AudioProcessor::applyNetworkSettings(const juce::String& host, int port,
+                                                   const juce::String& streamName,
+                                                   const juce::String& psk) {
+    {
+        std::lock_guard<std::mutex> lock(settingsMutex_);
+        targetHost_ = host.trim().isNotEmpty() ? host.trim() : "239.255.10.10";
+        targetPort_ = juce::jlimit(1024, 65535, port);
+        streamName_ = streamName.trim().isNotEmpty() ? streamName.trim() : "Reaper Master";
+        pskKey_ = psk;
+        apvts.state.setProperty("targetHost", targetHost_, nullptr);
+        apvts.state.setProperty("targetPort", targetPort_, nullptr);
+        apvts.state.setProperty("streamName", streamName_, nullptr);
+        apvts.state.setProperty("pskKey", pskKey_, nullptr);
+    }
+
+    if (wantRunning_.load(std::memory_order_relaxed)) {
+        startStream();
+    }
+}
+
+void ${targetName}AudioProcessor::startStream() {
+    wantRunning_.store(true, std::memory_order_relaxed);
+    const auto cfg = buildTransportConfig();
+    const bool isTx = apvts.getRawParameterValue("mode")->load() < 0.5f;
+    if (isTx)
+        transport.startSender(cfg);
+    else
+        transport.startReceiver(cfg);
+}
+
+void ${targetName}AudioProcessor::stopStream() {
+    wantRunning_.store(false, std::memory_order_relaxed);
+    transport.stopTransport();
 }
 
 void ${targetName}AudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
     const int maxChannels = juce::jmax(2, getTotalNumInputChannels());
-    interleavedScratch_.assign(static_cast<size_t>(samplesPerBlock * maxChannels * 2), 0.0f);
+    currentSampleRate_.store(sampleRate, std::memory_order_relaxed);
+    currentChannels_.store(juce::jmin(maxChannels, 2), std::memory_order_relaxed);
+    interleavedScratch_.assign(static_cast<size_t>(samplesPerBlock * maxChannels * 4), 0.0f);
 
-    lanbridge::CodecSettings settings;
-    settings.codec = lanbridge::${codecEnumValue(config.codec)};
-    settings.sampleRate = static_cast<uint32_t>(sampleRate);
-    settings.channels = static_cast<uint8_t>(juce::jmin(maxChannels, ${config.channels}));
-    settings.opusBitrateBps = ${config.opusBitrateKbps * 1000};
-    settings.flacCompressionLevel = ${config.flacLevel};
-    settings.enableFec = ${config.enableFec ? 'true' : 'false'};
-
-    const char* psk = ${config.enableEncryption ? `"${config.encryptionKey.replace(/"/g, '\\"')}"` : 'nullptr'};
-    transport.startSender("${config.targetHost}", ${config.port}, settings, ${config.dscpQoS ? 'true' : 'false'}, psk);
+    if (wantRunning_.load(std::memory_order_relaxed)) {
+        startStream();
+    }
 }
 
 void ${targetName}AudioProcessor::releaseResources() {
@@ -1170,6 +1428,12 @@ void ${targetName}AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
 
     const int numSamples = buffer.getNumSamples();
     const int numChannels = buffer.getNumChannels();
+    if (numSamples <= 0 || numChannels <= 0) return;
+
+    const size_t needed = static_cast<size_t>(numSamples * numChannels);
+    if (interleavedScratch_.size() < needed)
+        return; // Safety guard without allocating on audio thread
+
     const float gainLinear = juce::Decibels::decibelsToGain(apvts.getRawParameterValue("gain")->load());
     const bool muted = apvts.getRawParameterValue("mute")->load() > 0.5f;
     const bool isTx = apvts.getRawParameterValue("mode")->load() < 0.5f;
@@ -1190,9 +1454,14 @@ void ${targetName}AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
             sumLL += static_cast<double>(l) * l;
             sumRR += static_cast<double>(r) * r;
         }
-        transport.pushAudioInterleaved(interleavedScratch_.data(), numSamples, numChannels);
+        if (transport.isRunning() && transport.isSender())
+            transport.pushAudioInterleaved(interleavedScratch_.data(), numSamples, numChannels);
     } else {
-        transport.pullAudioInterleaved(interleavedScratch_.data(), numSamples, numChannels);
+        if (transport.isRunning() && !transport.isSender())
+            transport.pullAudioInterleaved(interleavedScratch_.data(), numSamples, numChannels);
+        else
+            std::fill_n(interleavedScratch_.begin(), needed, 0.0f);
+
         for (int s = 0; s < numSamples; ++s) {
             float l = 0.0f, r = 0.0f;
             for (int ch = 0; ch < numChannels; ++ch) {
@@ -1225,8 +1494,21 @@ void ${targetName}AudioProcessor::getStateInformation(juce::MemoryBlock& destDat
 }
 
 void ${targetName}AudioProcessor::setStateInformation(const void* data, int sizeInBytes) {
-    if (auto xml = getXmlFromBinary(data, sizeInBytes))
+    if (auto xml = getXmlFromBinary(data, sizeInBytes)) {
         apvts.replaceState(juce::ValueTree::fromXml(*xml));
+        std::lock_guard<std::mutex> lock(settingsMutex_);
+        if (apvts.state.hasProperty("targetHost"))
+            targetHost_ = apvts.state.getProperty("targetHost").toString();
+        if (apvts.state.hasProperty("targetPort"))
+            targetPort_ = static_cast<int>(apvts.state.getProperty("targetPort"));
+        if (apvts.state.hasProperty("streamName"))
+            streamName_ = apvts.state.getProperty("streamName").toString();
+        if (apvts.state.hasProperty("pskKey"))
+            pskKey_ = apvts.state.getProperty("pskKey").toString();
+    }
+    if (wantRunning_.load(std::memory_order_relaxed)) {
+        startStream();
+    }
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() {
@@ -1239,7 +1521,7 @@ juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() {
 #include "PluginProcessor.h"
 
 class ${targetName}AudioProcessorEditor : public juce::AudioProcessorEditor,
-                                          private juce::Timer {
+                                      private juce::Timer {
 public:
     explicit ${targetName}AudioProcessorEditor(${targetName}AudioProcessor&);
     ~${targetName}AudioProcessorEditor() override = default;
@@ -1249,88 +1531,520 @@ public:
 
 private:
     void timerCallback() override;
+    void applyNetworkFromUi();
+    void setMode(bool isTx);
+    void refreshDiscoveredStreams();
+    void styleDarkEditor(juce::TextEditor& ed, const juce::String& placeholder);
+    void styleDarkCombo(juce::ComboBox& box);
+    void styleToggle(juce::ToggleButton& btn);
 
     ${targetName}AudioProcessor& processor_;
+
+    // Header actions
+    juce::TextButton txButton_ { "TX Sender" };
+    juce::TextButton rxButton_ { "RX Receiver" };
+    juce::TextButton startStopButton_ { "STOP" };
+
+    // Network routing controls
+    juce::TextEditor hostEditor_;
+    juce::TextEditor portEditor_;
+    juce::TextEditor nameEditor_;
+    juce::TextEditor pskEditor_;
+    juce::TextButton applyButton_ { "Apply" };
+    juce::ComboBox discoveredBox_;
+
+    // Audio & codec controls
     juce::ComboBox codecBox_;
+    juce::ComboBox bufferBox_;
+    juce::ComboBox jitterBox_;
+    juce::Slider bitrateSlider_;
     juce::Slider gainSlider_;
     juce::ToggleButton muteButton_ { "Mute" };
+    juce::ToggleButton fecButton_ { "FEC / PLC" };
+    juce::ToggleButton asrcButton_ { "ASRC Drift" };
+    juce::ToggleButton dscpButton_ { "DSCP QoS" };
+    juce::ToggleButton discoveryButton_ { "LAN Discovery" };
+
+    // APVTS attachments (declared AFTER controls so they destruct first)
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> codecAttach_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> bufferAttach_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> jitterAttach_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> bitrateAttach_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> gainAttach_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> muteAttach_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> fecAttach_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> asrcAttach_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> dscpAttach_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> discoveryAttach_;
+
+    // Meter & telemetry state
     float displayPeakL_ = 0.0f;
     float displayPeakR_ = 0.0f;
+    float holdPeakL_ = 0.0f;
+    float holdPeakR_ = 0.0f;
+    int holdDecayL_ = 0;
+    int holdDecayR_ = 0;
     float displayCorr_ = 1.0f;
+
+    juce::String localIpText_;
+    juce::String feedbackText_;
+    int feedbackTimer_ = 0;
+    int discoveryTick_ = 0;
+    uint64_t prevBytes_ = 0;
+    int64_t prevRateMs_ = 0;
+    float liveKbps_ = 0.0f;
+    std::vector<lanbridge::DiscoveredStream> lastStreams_;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(${targetName}AudioProcessorEditor)
 };
 `;
 
   const editorCpp = `#include "PluginEditor.h"
+#include <cmath>
+
+namespace {
+const juce::Colour kBgCanvas   { 0xff0f1115 };
+const juce::Colour kBgPanel    { 0xff171a21 };
+const juce::Colour kBgRecess   { 0xff0d0f13 };
+const juce::Colour kBorder     { 0xff262b36 };
+const juce::Colour kTextMain   { 0xffe6e9ef };
+const juce::Colour kTextMuted  { 0xff9aa3b2 };
+const juce::Colour kTextDim    { 0xff6c7587 };
+const juce::Colour kAccent     { 0xffe5a93b };
+const juce::Colour kGreen      { 0xff22c55e };
+const juce::Colour kRed        { 0xffef4444 };
+}
 
 ${targetName}AudioProcessorEditor::${targetName}AudioProcessorEditor(${targetName}AudioProcessor& p)
     : AudioProcessorEditor(&p), processor_(p) {
-    setSize(580, 300);
+    setSize(720, 520);
 
-    codecBox_.addItemList({ "PCM 24-bit", "PCM 16-bit", "FLAC", "Opus" }, 1);
-    codecBox_.setSelectedId(${['pcm24', 'pcm16', 'flac', 'opus'].indexOf(config.codec) + 1});
+    localIpText_ = ${targetName}AudioProcessor::getLocalIpSummary();
+    prevRateMs_ = juce::Time::currentTimeMillis();
+
+    // Header buttons
+    addAndMakeVisible(txButton_);
+    addAndMakeVisible(rxButton_);
+    addAndMakeVisible(startStopButton_);
+
+    txButton_.onClick = [this] { setMode(true); };
+    rxButton_.onClick = [this] { setMode(false); };
+    startStopButton_.onClick = [this] {
+        if (processor_.isStreamRunning()) {
+            processor_.stopStream();
+            feedbackText_ = "Stream stopped";
+        } else {
+            applyNetworkFromUi();
+            processor_.startStream();
+            feedbackText_ = "Stream started";
+        }
+        feedbackTimer_ = 75;
+    };
+
+    // Network editors
+    styleDarkEditor(hostEditor_, "239.255.10.10 or PC IP");
+    hostEditor_.setText(processor_.getTargetHost(), false);
+    addAndMakeVisible(hostEditor_);
+
+    styleDarkEditor(portEditor_, "49160");
+    portEditor_.setInputRestrictions(5, "0123456789");
+    portEditor_.setText(juce::String(processor_.getTargetPort()), false);
+    addAndMakeVisible(portEditor_);
+
+    styleDarkEditor(nameEditor_, "Reaper Master");
+    nameEditor_.setText(processor_.getStreamName(), false);
+    addAndMakeVisible(nameEditor_);
+
+    styleDarkEditor(pskEditor_, "Optional PSK (8+ chars)");
+    pskEditor_.setPasswordCharacter(0x2022);
+    pskEditor_.setText(processor_.getPskKey(), false);
+    addAndMakeVisible(pskEditor_);
+
+    applyButton_.setColour(juce::TextButton::buttonColourId, kAccent);
+    applyButton_.setColour(juce::TextButton::textColourOffId, kBgCanvas);
+    applyButton_.onClick = [this] { applyNetworkFromUi(); };
+    addAndMakeVisible(applyButton_);
+
+    styleDarkCombo(discoveredBox_);
+    discoveredBox_.setTextWhenNothingSelected("No LAN streams detected yet...");
+    discoveredBox_.onChange = [this] {
+        const int idx = discoveredBox_.getSelectedItemIndex();
+        if (idx >= 0 && idx < static_cast<int>(lastStreams_.size())) {
+            const auto& s = lastStreams_[static_cast<size_t>(idx)];
+            hostEditor_.setText(s.hostIp, false);
+            portEditor_.setText(juce::String(s.port), false);
+            nameEditor_.setText(s.name, false);
+            setMode(false);
+            applyNetworkFromUi();
+        }
+    };
+    addAndMakeVisible(discoveredBox_);
+
+    // Audio & Codec controls
+    styleDarkCombo(codecBox_);
+    codecBox_.addItemList({ "PCM 24-bit", "PCM 16-bit", "FLAC (Lossless)", "Opus Low-Delay" }, 1);
+    codecBox_.onChange = [this] {
+        if (processor_.isStreamRunning()) processor_.startStream();
+    };
     addAndMakeVisible(codecBox_);
 
+    styleDarkCombo(bufferBox_);
+    bufferBox_.addItemList({ "32 smp", "64 smp", "128 smp", "256 smp", "512 smp" }, 1);
+    bufferBox_.onChange = [this] {
+        if (processor_.isStreamRunning()) processor_.startStream();
+    };
+    addAndMakeVisible(bufferBox_);
+
+    styleDarkCombo(jitterBox_);
+    jitterBox_.addItemList({ "0 pkts", "1 pkt", "2 pkts", "3 pkts", "4 pkts", "6 pkts" }, 1);
+    jitterBox_.onChange = [this] {
+        if (processor_.isStreamRunning()) processor_.startStream();
+    };
+    addAndMakeVisible(jitterBox_);
+
+    bitrateSlider_.setSliderStyle(juce::Slider::LinearHorizontal);
+    bitrateSlider_.setTextBoxStyle(juce::Slider::TextBoxRight, false, 72, 22);
+    bitrateSlider_.setTextValueSuffix(" kbps");
+    bitrateSlider_.setColour(juce::Slider::trackColourId, kAccent);
+    bitrateSlider_.setColour(juce::Slider::thumbColourId, kAccent);
+    bitrateSlider_.setColour(juce::Slider::backgroundColourId, kBorder);
+    bitrateSlider_.setColour(juce::Slider::textBoxTextColourId, kTextMain);
+    bitrateSlider_.setColour(juce::Slider::textBoxOutlineColourId, kBorder);
+    bitrateSlider_.onDragEnd = [this] {
+        if (processor_.isStreamRunning()) processor_.startStream();
+    };
+    addAndMakeVisible(bitrateSlider_);
+
     gainSlider_.setSliderStyle(juce::Slider::LinearHorizontal);
-    gainSlider_.setRange(-24.0, 12.0, 0.1);
-    gainSlider_.setValue(${config.gainDb.toFixed(1)});
+    gainSlider_.setTextBoxStyle(juce::Slider::TextBoxRight, false, 72, 22);
     gainSlider_.setTextValueSuffix(" dB");
+    gainSlider_.setColour(juce::Slider::trackColourId, kAccent);
+    gainSlider_.setColour(juce::Slider::thumbColourId, kAccent);
+    gainSlider_.setColour(juce::Slider::backgroundColourId, kBorder);
+    gainSlider_.setColour(juce::Slider::textBoxTextColourId, kTextMain);
+    gainSlider_.setColour(juce::Slider::textBoxOutlineColourId, kBorder);
     addAndMakeVisible(gainSlider_);
 
+    styleToggle(muteButton_);
+    styleToggle(fecButton_);
+    styleToggle(asrcButton_);
+    styleToggle(dscpButton_);
+    styleToggle(discoveryButton_);
+
+    fecButton_.onClick = [this] { if (processor_.isStreamRunning()) processor_.startStream(); };
+    asrcButton_.onClick = [this] { if (processor_.isStreamRunning()) processor_.startStream(); };
+    dscpButton_.onClick = [this] { if (processor_.isStreamRunning()) processor_.startStream(); };
+    discoveryButton_.onClick = [this] { if (processor_.isStreamRunning()) processor_.startStream(); };
+
     addAndMakeVisible(muteButton_);
+    addAndMakeVisible(fecButton_);
+    addAndMakeVisible(asrcButton_);
+    addAndMakeVisible(dscpButton_);
+    addAndMakeVisible(discoveryButton_);
+
+    // Wire APVTS attachments so EVERY control drives real DSP parameters
+    codecAttach_     = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "codec", codecBox_);
+    bufferAttach_    = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "buffer", bufferBox_);
+    jitterAttach_    = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "jitter", jitterBox_);
+    bitrateAttach_   = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(processor_.apvts, "bitrate", bitrateSlider_);
+    gainAttach_      = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(processor_.apvts, "gain", gainSlider_);
+    muteAttach_      = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "mute", muteButton_);
+    fecAttach_       = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "fec", fecButton_);
+    asrcAttach_      = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "asrc", asrcButton_);
+    dscpAttach_      = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "dscp", dscpButton_);
+    discoveryAttach_ = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "discovery", discoveryButton_);
+
     startTimerHz(30);
 }
 
+void ${targetName}AudioProcessorEditor::styleDarkEditor(juce::TextEditor& ed, const juce::String& placeholder) {
+    ed.setColour(juce::TextEditor::backgroundColourId, kBgRecess);
+    ed.setColour(juce::TextEditor::textColourId, kTextMain);
+    ed.setColour(juce::TextEditor::outlineColourId, kBorder);
+    ed.setColour(juce::TextEditor::focusedOutlineColourId, kAccent);
+    ed.setTextToShowWhenEmpty(placeholder, kTextDim);
+    ed.setFont(juce::FontOptions(13.0f));
+}
+
+void ${targetName}AudioProcessorEditor::styleDarkCombo(juce::ComboBox& box) {
+    box.setColour(juce::ComboBox::backgroundColourId, kBgRecess);
+    box.setColour(juce::ComboBox::textColourId, kTextMain);
+    box.setColour(juce::ComboBox::outlineColourId, kBorder);
+    box.setColour(juce::ComboBox::arrowColourId, kTextMuted);
+}
+
+void ${targetName}AudioProcessorEditor::styleToggle(juce::ToggleButton& btn) {
+    btn.setColour(juce::ToggleButton::textColourId, kTextMain);
+    btn.setColour(juce::ToggleButton::tickColourId, kAccent);
+    btn.setColour(juce::ToggleButton::tickDisabledColourId, kTextDim);
+}
+
+void ${targetName}AudioProcessorEditor::setMode(bool isTx) {
+    if (auto* param = processor_.apvts.getParameter("mode")) {
+        param->beginChangeGesture();
+        param->setValueNotifyingHost(isTx ? 0.0f : 1.0f);
+        param->endChangeGesture();
+    }
+    processor_.applyNetworkSettings(
+        hostEditor_.getText(),
+        portEditor_.getText().getIntValue(),
+        nameEditor_.getText(),
+        pskEditor_.getText()
+    );
+    feedbackText_ = isTx ? "Switched to TX Sender" : "Switched to RX Receiver";
+    feedbackTimer_ = 75;
+    repaint();
+}
+
+void ${targetName}AudioProcessorEditor::applyNetworkFromUi() {
+    const int port = juce::jlimit(1024, 65535, portEditor_.getText().getIntValue() > 0
+                                               ? portEditor_.getText().getIntValue()
+                                               : 49160);
+    portEditor_.setText(juce::String(port), false);
+
+    processor_.applyNetworkSettings(
+        hostEditor_.getText(),
+        port,
+        nameEditor_.getText(),
+        pskEditor_.getText()
+    );
+    feedbackText_ = "Applied: " + processor_.transport.getActiveHost() + ":" + juce::String(processor_.transport.getActivePort());
+    feedbackTimer_ = 90;
+    repaint();
+}
+
+void ${targetName}AudioProcessorEditor::refreshDiscoveredStreams() {
+    auto streams = processor_.transport.getDiscoveredStreams();
+    lastStreams_ = streams;
+    const int prevSel = discoveredBox_.getSelectedId();
+    discoveredBox_.clear(juce::dontSendNotification);
+    for (int i = 0; i < static_cast<int>(streams.size()); ++i) {
+        const auto& s = streams[static_cast<size_t>(i)];
+        discoveredBox_.addItem(s.name + " (" + s.hostIp + ":" + juce::String(s.port) + ")", i + 1);
+    }
+    if (prevSel > 0 && prevSel <= discoveredBox_.getNumItems())
+        discoveredBox_.setSelectedId(prevSel, juce::dontSendNotification);
+}
+
 void ${targetName}AudioProcessorEditor::timerCallback() {
-    displayPeakL_ = juce::jmax(displayPeakL_ * 0.85f, processor_.meterPeakL.load());
-    displayPeakR_ = juce::jmax(displayPeakR_ * 0.85f, processor_.meterPeakR.load());
-    displayCorr_ = displayCorr_ * 0.8f + processor_.meterCorrelation.load() * 0.2f;
+    const float rawL = processor_.meterPeakL.load(std::memory_order_relaxed);
+    const float rawR = processor_.meterPeakR.load(std::memory_order_relaxed);
+    displayPeakL_ = juce::jmax(displayPeakL_ * 0.84f, rawL);
+    displayPeakR_ = juce::jmax(displayPeakR_ * 0.84f, rawR);
+    displayCorr_ = displayCorr_ * 0.82f + processor_.meterCorrelation.load(std::memory_order_relaxed) * 0.18f;
+
+    if (rawL >= holdPeakL_) { holdPeakL_ = rawL; holdDecayL_ = 30; }
+    else if (holdDecayL_ > 0) --holdDecayL_;
+    else holdPeakL_ *= 0.92f;
+
+    if (rawR >= holdPeakR_) { holdPeakR_ = rawR; holdDecayR_ = 30; }
+    else if (holdDecayR_ > 0) --holdDecayR_;
+    else holdPeakR_ *= 0.92f;
+
+    // Button visual state sync
+    const bool isTx = processor_.apvts.getRawParameterValue("mode")->load() < 0.5f;
+    txButton_.setColour(juce::TextButton::buttonColourId, isTx ? kAccent : kBgRecess);
+    txButton_.setColour(juce::TextButton::textColourOffId, isTx ? kBgCanvas : kTextMuted);
+    rxButton_.setColour(juce::TextButton::buttonColourId, !isTx ? kAccent : kBgRecess);
+    rxButton_.setColour(juce::TextButton::textColourOffId, !isTx ? kBgCanvas : kTextMuted);
+
+    const bool running = processor_.isStreamRunning();
+    startStopButton_.setButtonText(running ? "STOP" : "START");
+    startStopButton_.setColour(juce::TextButton::buttonColourId, running ? juce::Colour(0xff3a1d20) : juce::Colour(0xff183524));
+    startStopButton_.setColour(juce::TextButton::textColourOffId, running ? juce::Colour(0xfffca5a5) : kGreen);
+
+    // Live bitrate calculation every ~500 ms
+    const int64_t now = juce::Time::currentTimeMillis();
+    const uint64_t curBytes = processor_.transport.getBytesTransferred();
+    if (now - prevRateMs_ >= 500) {
+        const double dtSec = static_cast<double>(now - prevRateMs_) / 1000.0;
+        const double deltaBytes = curBytes >= prevBytes_ ? static_cast<double>(curBytes - prevBytes_) : 0.0;
+        liveKbps_ = static_cast<float>((deltaBytes * 8.0 / 1000.0) / (std::max)(0.1, dtSec));
+        prevBytes_ = curBytes;
+        prevRateMs_ = now;
+    }
+
+    if (++discoveryTick_ >= 60) {
+        discoveryTick_ = 0;
+        refreshDiscoveredStreams();
+    }
+
+    if (feedbackTimer_ > 0) --feedbackTimer_;
+
     repaint();
 }
 
 void ${targetName}AudioProcessorEditor::paint(juce::Graphics& g) {
-    g.fillAll(juce::Colour(0xff0f1115));
+    g.fillAll(kBgCanvas);
 
-    g.setColour(juce::Colour(0xffe6e9ef));
+    // Top Header Bar
+    g.setColour(kBgPanel);
+    g.fillRect(0, 0, getWidth(), 56);
+    g.setColour(kBorder);
+    g.drawHorizontalLine(56, 0.0f, static_cast<float>(getWidth()));
+
+    g.setColour(kTextMain);
     g.setFont(juce::FontOptions(20.0f, juce::Font::bold));
-    g.drawText("${config.pluginName}", 24, 20, 240, 28, juce::Justification::left);
+    g.drawText("LanBridge", 20, 10, 140, 24, juce::Justification::left);
 
-    g.setColour(juce::Colour(0xff9aa3b2));
-    g.setFont(juce::FontOptions(12.0f));
-    g.drawText("${config.targetHost}:${config.port}  ·  ${spec.shortName}  ·  ${config.sampleRate} Hz",
-               24, 50, 400, 18, juce::Justification::left);
+    const bool running = processor_.isStreamRunning();
+    const bool isTx = processor_.apvts.getRawParameterValue("mode")->load() < 0.5f;
+    g.setColour(running ? (isTx ? kAccent : kGreen) : kRed);
+    g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
+    const juce::String statusText = running
+        ? (isTx ? "TX ACTIVE  ->  " : "RX ACTIVE  <-  ")
+            + processor_.transport.getActiveHost() + ":" + juce::String(processor_.transport.getActivePort())
+        : "STOPPED";
+    g.drawText(statusText, 20, 33, 390, 16, juce::Justification::left);
 
-    auto drawMeter = [&](int y, float peak, const juce::String& label) {
-        g.setColour(juce::Colour(0xff9aa3b2));
-        g.drawText(label, 24, y, 20, 16, juce::Justification::left);
-        g.setColour(juce::Colour(0xff1c2029));
-        g.fillRoundedRectangle(48.0f, static_cast<float>(y + 3), 508.0f, 10.0f, 3.0f);
-        const float w = juce::jlimit(0.0f, 1.0f, peak) * 508.0f;
-        g.setColour(peak > 0.98f ? juce::Colour(0xffef4444) : juce::Colour(0xffe5a93b));
-        g.fillRoundedRectangle(48.0f, static_cast<float>(y + 3), w, 10.0f, 3.0f);
+    // Card 1: Network & Routing
+    g.setColour(kBgPanel);
+    g.fillRoundedRectangle(20.0f, 70.0f, 680.0f, 152.0f, 10.0f);
+    g.setColour(kBorder);
+    g.drawRoundedRectangle(20.0f, 70.0f, 680.0f, 152.0f, 10.0f, 1.0f);
+
+    g.setColour(kTextMain);
+    g.setFont(juce::FontOptions(13.0f, juce::Font::bold));
+    g.drawText("Network Routing", 36, 80, 180, 20, juce::Justification::left);
+
+    g.setColour(kTextMuted);
+    g.setFont(juce::FontOptions(11.0f));
+    g.drawText("This PC LAN IP: " + localIpText_, 320, 80, 364, 20, juce::Justification::right);
+
+    g.setColour(kTextDim);
+    g.drawText("Destination / Multicast IP", 36, 104, 200, 14, juce::Justification::left);
+    g.drawText("UDP Port", 244, 104, 90, 14, juce::Justification::left);
+    g.drawText("Stream Name", 342, 104, 140, 14, juce::Justification::left);
+    g.drawText("PSK Key (optional)", 490, 104, 120, 14, juce::Justification::left);
+    g.drawText("Auto-Discovered LAN Streams", 36, 158, 260, 14, juce::Justification::left);
+
+    if (feedbackTimer_ > 0 && feedbackText_.isNotEmpty()) {
+        g.setColour(kGreen);
+        g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
+        g.drawText(feedbackText_, 360, 158, 324, 16, juce::Justification::right);
+    }
+
+    // Card 2: Audio & Codec
+    g.setColour(kBgPanel);
+    g.fillRoundedRectangle(20.0f, 236.0f, 680.0f, 138.0f, 10.0f);
+    g.setColour(kBorder);
+    g.drawRoundedRectangle(20.0f, 236.0f, 680.0f, 138.0f, 10.0f, 1.0f);
+
+    g.setColour(kTextMain);
+    g.setFont(juce::FontOptions(13.0f, juce::Font::bold));
+    g.drawText("Codec & Audio Engine", 36, 246, 220, 20, juce::Justification::left);
+
+    g.setColour(kTextDim);
+    g.setFont(juce::FontOptions(11.0f));
+    g.drawText("Codec", 36, 270, 140, 14, juce::Justification::left);
+    g.drawText("Buffer / Packet", 204, 270, 110, 14, juce::Justification::left);
+    g.drawText("Jitter Buffer", 322, 270, 100, 14, juce::Justification::left);
+    g.drawText("Opus Bitrate", 434, 270, 100, 14, juce::Justification::left);
+    g.drawText("Trim Gain", 36, 320, 80, 14, juce::Justification::left);
+
+    // Card 3: Live Meters & Telemetry
+    g.setColour(kBgPanel);
+    g.fillRoundedRectangle(20.0f, 388.0f, 680.0f, 116.0f, 10.0f);
+    g.setColour(kBorder);
+    g.drawRoundedRectangle(20.0f, 388.0f, 680.0f, 116.0f, 10.0f, 1.0f);
+
+    auto drawMeter = [&](int y, float peak, float hold, const juce::String& label) {
+        const float x = 58.0f;
+        const float mw = 560.0f;
+        g.setColour(kTextMuted);
+        g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
+        g.drawText(label, 36, y - 2, 18, 16, juce::Justification::left);
+
+        g.setColour(kBgRecess);
+        g.fillRoundedRectangle(x, static_cast<float>(y), mw, 11.0f, 3.0f);
+
+        const float db = peak > 0.0001f ? juce::jlimit(-60.0f, 6.0f, 20.0f * std::log10(peak)) : -60.0f;
+        const float norm = juce::jlimit(0.0f, 1.0f, (db + 60.0f) / 60.0f);
+        const int segs = 48;
+        const float segW = mw / static_cast<float>(segs);
+        const int activeSegs = static_cast<int>(std::round(norm * static_cast<float>(segs)));
+
+        for (int i = 0; i < activeSegs; ++i) {
+            const float ratio = static_cast<float>(i) / static_cast<float>(segs);
+            g.setColour(ratio > 0.92f ? kRed : (ratio > 0.78f ? kAccent : kGreen));
+            g.fillRect(x + i * segW + 1.0f, static_cast<float>(y) + 1.0f, segW - 2.0f, 9.0f);
+        }
+
+        if (hold > 0.001f) {
+            const float hDb = juce::jlimit(-60.0f, 6.0f, 20.0f * std::log10(hold));
+            const float hNorm = juce::jlimit(0.0f, 1.0f, (hDb + 60.0f) / 60.0f);
+            g.setColour(hDb > -1.0f ? kRed : kTextMain);
+            g.fillRect(x + hNorm * mw - 1.0f, static_cast<float>(y), 2.0f, 11.0f);
+        }
+
+        g.setColour(peak >= 0.99f ? kRed : kTextMain);
+        g.setFont(juce::FontOptions(11.0f));
+        g.drawText(db <= -59.0f ? "-inf dB" : juce::String(db, 1) + " dB",
+                   624, y - 2, 62, 16, juce::Justification::right);
     };
-    drawMeter(104, displayPeakL_, "L");
-    drawMeter(128, displayPeakR_, "R");
 
-    // Phase correlation bar (-1 .. +1)
-    g.setColour(juce::Colour(0xff1c2029));
-    g.fillRoundedRectangle(48.0f, 158.0f, 508.0f, 6.0f, 2.0f);
-    const float cx = 48.0f + ((displayCorr_ + 1.0f) * 0.5f) * 508.0f;
-    g.setColour(displayCorr_ < 0.0f ? juce::Colour(0xffef4444) : juce::Colour(0xff22c55e));
-    g.fillEllipse(cx - 4.0f, 157.0f, 8.0f, 8.0f);
+    drawMeter(404, displayPeakL_, holdPeakL_, "L");
+    drawMeter(424, displayPeakR_, holdPeakR_, "R");
 
-    g.setColour(juce::Colour(0xff6c7587));
-    g.drawText("Pkts: " + juce::String(processor_.transport.getPacketsTransferred())
-             + "  ·  Lost: " + juce::String(processor_.transport.getDroppedPackets())
-             + "  ·  Corr: " + juce::String(displayCorr_, 2),
-               24, 254, 480, 20, juce::Justification::left);
+    // Phase Correlation bar
+    g.setColour(kTextMuted);
+    g.setFont(juce::FontOptions(10.5f));
+    g.drawText("Phase", 36, 444, 38, 12, juce::Justification::left);
+    g.setColour(kBgRecess);
+    g.fillRoundedRectangle(76.0f, 447.0f, 542.0f, 6.0f, 2.0f);
+    g.setColour(kBorder);
+    g.fillRect(76.0f + 271.0f, 445.0f, 1.0f, 10.0f);
+    const float cx = 76.0f + ((juce::jlimit(-1.0f, 1.0f, displayCorr_) + 1.0f) * 0.5f) * 542.0f;
+    g.setColour(displayCorr_ < 0.0f ? kRed : kGreen);
+    g.fillRect(cx - 3.0f, 445.0f, 6.0f, 10.0f);
+    g.setColour(kTextMain);
+    g.drawText(juce::String(displayCorr_, 2), 624, 443, 62, 14, juce::Justification::right);
+
+    // Bottom live telemetry strip
+    const int fifoPct = static_cast<int>(
+        (static_cast<float>(processor_.transport.getFifoReadySamples())
+         / static_cast<float>(processor_.transport.getFifoCapacitySamples())) * 100.0f);
+    const juce::String telemetry =
+        "Pkts: " + juce::String(processor_.transport.getPacketsTransferred())
+        + "   |   Rate: " + juce::String(liveKbps_, 0) + " kbps"
+        + "   |   Lost: " + juce::String(processor_.transport.getDroppedPackets())
+        + "   |   Overruns: " + juce::String(processor_.transport.getOverruns())
+        + "   |   FIFO: " + juce::String(fifoPct) + "%"
+        + "   |   Est. Latency: " + juce::String(processor_.getEstimatedLatencyMs(), 2) + " ms"
+        + "   |   SR: " + juce::String(processor_.getCurrentSampleRate() / 1000.0, 1) + " kHz";
+
+    g.setColour(kTextMuted);
+    g.setFont(juce::FontOptions(11.0f));
+    g.drawText(telemetry, 36, 474, 650, 18, juce::Justification::left);
 }
 
 void ${targetName}AudioProcessorEditor::resized() {
-    codecBox_.setBounds(24, 198, 160, 30);
-    gainSlider_.setBounds(200, 198, 250, 30);
-    muteButton_.setBounds(468, 198, 88, 30);
+    // Header buttons
+    txButton_.setBounds(418, 13, 94, 30);
+    rxButton_.setBounds(518, 13, 94, 30);
+    startStopButton_.setBounds(620, 13, 80, 30);
+
+    // Network row
+    hostEditor_.setBounds(36, 121, 200, 28);
+    portEditor_.setBounds(244, 121, 90, 28);
+    nameEditor_.setBounds(342, 121, 140, 28);
+    pskEditor_.setBounds(490, 121, 124, 28);
+    applyButton_.setBounds(622, 121, 62, 28);
+    discoveredBox_.setBounds(36, 176, 648, 28);
+
+    // Codec row
+    codecBox_.setBounds(36, 287, 160, 26);
+    bufferBox_.setBounds(204, 287, 110, 26);
+    jitterBox_.setBounds(322, 287, 102, 26);
+    bitrateSlider_.setBounds(434, 287, 250, 26);
+
+    // Gain + toggles row
+    gainSlider_.setBounds(36, 336, 212, 24);
+    muteButton_.setBounds(256, 336, 62, 24);
+    fecButton_.setBounds(322, 336, 84, 24);
+    asrcButton_.setBounds(410, 336, 90, 24);
+    dscpButton_.setBounds(504, 336, 86, 24);
+    discoveryButton_.setBounds(594, 336, 98, 24);
 }
 `;
 

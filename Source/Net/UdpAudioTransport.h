@@ -6,59 +6,86 @@
 #include "../DSP/DriftCompensator.h"
 #include <juce_core/juce_core.h>
 #include <atomic>
+#include <memory>
 #include <vector>
 
 namespace lanbridge {
 
+struct TransportConfig {
+    juce::String host { "239.255.10.10" };
+    juce::String streamName { "Reaper Master" };
+    uint16_t port = kDefaultPort;
+    int framesPerPacket = 64;
+    int jitterPackets = 2;
+    bool enableDscpQoS = true;
+    bool enableDiscovery = true;
+    bool enableAsrc = true;
+    CodecSettings codec;
+    juce::String psk;
+};
+
 // Dedicated network worker thread decoupled from the real-time audio thread
-// via a lock-free juce::AbstractFifo ring buffer, with ASRC drift compensation,
-// optional FEC parity packets, LAN auto-discovery beacons, and PSK cipher.
+// via a lock-free juce::AbstractFifo ring buffer, with multicast join, ASRC
+// drift compensation, FEC/PLC, LAN auto-discovery beacons, and PSK cipher.
 class UdpAudioTransport : private juce::Thread {
 public:
     UdpAudioTransport();
     ~UdpAudioTransport() override;
 
-    void startSender(const juce::String& targetHost, uint16_t port,
-                     const CodecSettings& codec, bool enableDscpQoS,
-                     const char* pskOrNull);
-    void startReceiver(const juce::String& bindHost, uint16_t port,
-                       int jitterPackets, const char* pskOrNull);
+    void startSender(const TransportConfig& cfg);
+    void startReceiver(const TransportConfig& cfg);
     void stopTransport();
 
     // Real-time safe (wait-free, zero allocations)
     void pushAudioInterleaved(const float* data, int numFrames, int numChannels) noexcept;
     int  pullAudioInterleaved(float* dst, int numFrames, int numChannels) noexcept;
 
-    uint64_t getPacketsTransferred() const noexcept { return packetsTransferred_.load(); }
-    uint64_t getOverruns() const noexcept { return overruns_.load(); }
-    uint64_t getDroppedPackets() const noexcept { return droppedPackets_.load(); }
+    bool isRunning() const noexcept { return active_.load(std::memory_order_relaxed); }
+    bool isSender() const noexcept { return isSenderAtomic_.load(std::memory_order_relaxed); }
+    uint64_t getPacketsTransferred() const noexcept { return packetsTransferred_.load(std::memory_order_relaxed); }
+    uint64_t getBytesTransferred() const noexcept { return bytesTransferred_.load(std::memory_order_relaxed); }
+    uint64_t getOverruns() const noexcept { return overruns_.load(std::memory_order_relaxed); }
+    uint64_t getDroppedPackets() const noexcept { return droppedPackets_.load(std::memory_order_relaxed); }
+    int getFifoReadySamples() const noexcept { return fifo_.getNumReady(); }
+    int getFifoCapacitySamples() const noexcept { return kRingCapacitySamples; }
+    juce::String getActiveHost() const { return activeHost_; }
+    uint16_t getActivePort() const noexcept { return activePort_; }
+    int getActiveFramesPerPacket() const noexcept { return framesPerPacket_; }
     std::vector<DiscoveredStream> getDiscoveredStreams() const { return discovery_.getActiveStreams(); }
 
 private:
     void run() override;
+    static bool isMulticastIp(const juce::String& ip);
 
     static constexpr int kRingCapacitySamples = 48000;
     juce::AbstractFifo fifo_ { kRingCapacitySamples };
     std::vector<float> ringBuffer_;
 
-    juce::DatagramSocket socket_ { false };
-    juce::DatagramSocket discoverySocket_ { false };
+    std::unique_ptr<juce::DatagramSocket> socket_;
+    std::unique_ptr<juce::DatagramSocket> discoverySocket_;
     AudioCodec codec_;
     DriftCompensator drift_;
     PacketCipher cipher_;
     LanDiscovery discovery_;
 
-    juce::String targetHost_ { "239.255.10.10" };
-    uint16_t port_ = 49160;
-    bool isSender_ = true;
+    juce::String activeHost_ { "239.255.10.10" };
+    juce::String streamName_ { "Reaper Master" };
+    uint16_t activePort_ = kDefaultPort;
+    int framesPerPacket_ = 64;
     int jitterPackets_ = 2;
+    bool enableDiscovery_ = true;
+    bool enableAsrc_ = true;
+    bool isSender_ = true;
+
     uint32_t sequence_ = 0;
     uint32_t lastRxSequence_ = 0;
     uint32_t timestamp_ = 0;
     int64_t lastBeaconMs_ = 0;
 
     std::atomic<bool> active_ { false };
+    std::atomic<bool> isSenderAtomic_ { true };
     std::atomic<uint64_t> packetsTransferred_ { 0 };
+    std::atomic<uint64_t> bytesTransferred_ { 0 };
     std::atomic<uint64_t> overruns_ { 0 };
     std::atomic<uint64_t> droppedPackets_ { 0 };
 };

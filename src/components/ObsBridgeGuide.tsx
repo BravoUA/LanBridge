@@ -62,10 +62,17 @@ export function ObsBridgeGuide({ config, metrics }: ObsBridgeGuideProps) {
 
   const pluginInstallPath =
     os === 'windows'
-      ? `%ProgramData%\\obs-studio\\plugins\\obs-${safeName.toLowerCase()}\\bin\\64bit\\`
+      ? `# Цієї папки може ще не бути — команда створить її автоматично:\nNew-Item -ItemType Directory -Force -Path "$env:ProgramData\\obs-studio\\plugins\\obs-${safeName.toLowerCase()}\\bin\\64bit"\n# Потім скопіюйте сюди obs-${safeName.toLowerCase()}.dll (якщо він зібраний із libobs)`
       : os === 'macos'
-        ? `~/Library/Application Support/obs-studio/plugins/obs-${safeName.toLowerCase()}.plugin`
-        : `~/.config/obs-studio/plugins/obs-${safeName.toLowerCase()}/bin/64bit/`;
+        ? `mkdir -p ~/Library/Application\\ Support/obs-studio/plugins/\n# Скопіюйте obs-${safeName.toLowerCase()}.plugin у цю папку`
+        : `mkdir -p ~/.config/obs-studio/plugins/obs-${safeName.toLowerCase()}/bin/64bit/\n# Скопіюйте obs-${safeName.toLowerCase()}.so у цю папку`;
+
+  const reaperPluginPath =
+    os === 'windows'
+      ? `VST3: C:\\Program Files\\Common Files\\VST3\\${safeName}.vst3\nCLAP: C:\\Program Files\\Common Files\\CLAP\\${safeName}.clap`
+      : os === 'macos'
+        ? `VST3: ~/Library/Audio/Plug-Ins/VST3/${safeName}.vst3\nAU:   ~/Library/Audio/Plug-Ins/Components/${safeName}.component\nCLAP: ~/Library/Audio/Plug-Ins/CLAP/${safeName}.clap`
+        : `VST3: ~/.vst3/${safeName}.vst3\nCLAP: ~/.clap/${safeName}.clap`;
 
   const extraDriverLatency = method === 'native_plugin' ? 0 : os === 'linux' ? 2.6 : 5.3;
 
@@ -204,14 +211,30 @@ export function ObsBridgeGuide({ config, metrics }: ObsBridgeGuideProps) {
 
           {method === 'native_plugin' ? (
             <div className="space-y-3 text-sm text-[#9aa3b2] leading-relaxed">
+              {os === 'windows' && (
+                <p className="text-xs text-[#f8dfb0] bg-[#e5a93b]/10 border border-[#e5a93b]/35 rounded-lg p-3">
+                  На Windows стандартна збірка GitHub Actions створює <strong className="text-[#e6e9ef]">{safeName}.vst3</strong>,{' '}
+                  <strong className="text-[#e6e9ef]">{safeName}.clap</strong> і <strong className="text-[#e6e9ef]">{safeName}.exe</strong> (Standalone).
+                  Щоб одразу передати звук у OBS без компіляції <code className="font-mono">libobs</code>, перейдіть на вкладку{' '}
+                  <strong className="text-[#e6e9ef]">«Віртуальний мікрофон / Line-In»</strong> (Standalone RX + VB-CABLE).
+                </p>
+              )}
               <p>
-                У репозиторії вже є готовий файл{' '}
+                У репозиторії є файл{' '}
                 <code className="font-mono text-xs text-[#e6e9ef]">
                   Source/ObsBridge/obs-lanbridge.c
                 </code>
-                . Він реєструє джерело <strong className="text-[#e6e9ef]">{config.pluginName} Audio Input</strong> напряму в OBS Studio.
+                . Папку плагінів OBS потрібно створити вручну, якщо вона ще не існує:
               </p>
-              <CopyCommandBlock title="Шлях копіювання плагіна в OBS" command={pluginInstallPath} />
+              <CopyCommandBlock
+                title={
+                  os === 'windows'
+                    ? 'PowerShell: створити папку плагіна OBS'
+                    : 'Термінал: створити папку плагіна OBS'
+                }
+                command={pluginInstallPath}
+              />
+              <CopyCommandBlock title="Куди копіювати плагін для Reaper" command={reaperPluginPath} />
               <p className="text-xs text-[#9aa3b2]">
                 Після перезапуску OBS натисніть «+» у панелі Sources → оберіть{' '}
                 <strong className="text-[#e6e9ef]">{config.pluginName} Audio Input</strong>, вкажіть
@@ -232,6 +255,7 @@ export function ObsBridgeGuide({ config, metrics }: ObsBridgeGuideProps) {
                 Цей спосіб створює повноцінний віртуальний пристрій мікрофону / Line Output, який
                 бачить не лише OBS Studio, а й Discord, Teams, Zoom чи браузер.
               </p>
+              <CopyCommandBlock title="Куди копіювати плагін для Reaper" command={reaperPluginPath} />
               <CopyCommandBlock
                 title={
                   os === 'linux'

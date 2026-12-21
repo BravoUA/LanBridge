@@ -1,70 +1,447 @@
 #include "PluginEditor.h"
+#include <cmath>
+
+namespace {
+const juce::Colour kBgCanvas   { 0xff0f1115 };
+const juce::Colour kBgPanel    { 0xff171a21 };
+const juce::Colour kBgRecess   { 0xff0d0f13 };
+const juce::Colour kBorder     { 0xff262b36 };
+const juce::Colour kTextMain   { 0xffe6e9ef };
+const juce::Colour kTextMuted  { 0xff9aa3b2 };
+const juce::Colour kTextDim    { 0xff6c7587 };
+const juce::Colour kAccent     { 0xffe5a93b };
+const juce::Colour kGreen      { 0xff22c55e };
+const juce::Colour kRed        { 0xffef4444 };
+}
 
 LanBridgeAudioProcessorEditor::LanBridgeAudioProcessorEditor(LanBridgeAudioProcessor& p)
     : AudioProcessorEditor(&p), processor_(p) {
-    setSize(580, 300);
+    setSize(720, 520);
 
-    codecBox_.addItemList({ "PCM 24-bit", "PCM 16-bit", "FLAC", "Opus" }, 1);
-    codecBox_.setSelectedId(1);
+    localIpText_ = LanBridgeAudioProcessor::getLocalIpSummary();
+    prevRateMs_ = juce::Time::currentTimeMillis();
+
+    // Header buttons
+    addAndMakeVisible(txButton_);
+    addAndMakeVisible(rxButton_);
+    addAndMakeVisible(startStopButton_);
+
+    txButton_.onClick = [this] { setMode(true); };
+    rxButton_.onClick = [this] { setMode(false); };
+    startStopButton_.onClick = [this] {
+        if (processor_.isStreamRunning()) {
+            processor_.stopStream();
+            feedbackText_ = "Stream stopped";
+        } else {
+            applyNetworkFromUi();
+            processor_.startStream();
+            feedbackText_ = "Stream started";
+        }
+        feedbackTimer_ = 75;
+    };
+
+    // Network editors
+    styleDarkEditor(hostEditor_, "239.255.10.10 or PC IP");
+    hostEditor_.setText(processor_.getTargetHost(), false);
+    addAndMakeVisible(hostEditor_);
+
+    styleDarkEditor(portEditor_, "49160");
+    portEditor_.setInputRestrictions(5, "0123456789");
+    portEditor_.setText(juce::String(processor_.getTargetPort()), false);
+    addAndMakeVisible(portEditor_);
+
+    styleDarkEditor(nameEditor_, "Reaper Master");
+    nameEditor_.setText(processor_.getStreamName(), false);
+    addAndMakeVisible(nameEditor_);
+
+    styleDarkEditor(pskEditor_, "Optional PSK (8+ chars)");
+    pskEditor_.setPasswordCharacter(0x2022);
+    pskEditor_.setText(processor_.getPskKey(), false);
+    addAndMakeVisible(pskEditor_);
+
+    applyButton_.setColour(juce::TextButton::buttonColourId, kAccent);
+    applyButton_.setColour(juce::TextButton::textColourOffId, kBgCanvas);
+    applyButton_.onClick = [this] { applyNetworkFromUi(); };
+    addAndMakeVisible(applyButton_);
+
+    styleDarkCombo(discoveredBox_);
+    discoveredBox_.setTextWhenNothingSelected("No LAN streams detected yet...");
+    discoveredBox_.onChange = [this] {
+        const int idx = discoveredBox_.getSelectedItemIndex();
+        if (idx >= 0 && idx < static_cast<int>(lastStreams_.size())) {
+            const auto& s = lastStreams_[static_cast<size_t>(idx)];
+            hostEditor_.setText(s.hostIp, false);
+            portEditor_.setText(juce::String(s.port), false);
+            nameEditor_.setText(s.name, false);
+            setMode(false);
+            applyNetworkFromUi();
+        }
+    };
+    addAndMakeVisible(discoveredBox_);
+
+    // Audio & Codec controls
+    styleDarkCombo(codecBox_);
+    codecBox_.addItemList({ "PCM 24-bit", "PCM 16-bit", "FLAC (Lossless)", "Opus Low-Delay" }, 1);
+    codecBox_.onChange = [this] {
+        if (processor_.isStreamRunning()) processor_.startStream();
+    };
     addAndMakeVisible(codecBox_);
 
+    styleDarkCombo(bufferBox_);
+    bufferBox_.addItemList({ "32 smp", "64 smp", "128 smp", "256 smp", "512 smp" }, 1);
+    bufferBox_.onChange = [this] {
+        if (processor_.isStreamRunning()) processor_.startStream();
+    };
+    addAndMakeVisible(bufferBox_);
+
+    styleDarkCombo(jitterBox_);
+    jitterBox_.addItemList({ "0 pkts", "1 pkt", "2 pkts", "3 pkts", "4 pkts", "6 pkts" }, 1);
+    jitterBox_.onChange = [this] {
+        if (processor_.isStreamRunning()) processor_.startStream();
+    };
+    addAndMakeVisible(jitterBox_);
+
+    bitrateSlider_.setSliderStyle(juce::Slider::LinearHorizontal);
+    bitrateSlider_.setTextBoxStyle(juce::Slider::TextBoxRight, false, 72, 22);
+    bitrateSlider_.setTextValueSuffix(" kbps");
+    bitrateSlider_.setColour(juce::Slider::trackColourId, kAccent);
+    bitrateSlider_.setColour(juce::Slider::thumbColourId, kAccent);
+    bitrateSlider_.setColour(juce::Slider::backgroundColourId, kBorder);
+    bitrateSlider_.setColour(juce::Slider::textBoxTextColourId, kTextMain);
+    bitrateSlider_.setColour(juce::Slider::textBoxOutlineColourId, kBorder);
+    bitrateSlider_.onDragEnd = [this] {
+        if (processor_.isStreamRunning()) processor_.startStream();
+    };
+    addAndMakeVisible(bitrateSlider_);
+
     gainSlider_.setSliderStyle(juce::Slider::LinearHorizontal);
-    gainSlider_.setRange(-24.0, 12.0, 0.1);
-    gainSlider_.setValue(0.0);
+    gainSlider_.setTextBoxStyle(juce::Slider::TextBoxRight, false, 72, 22);
     gainSlider_.setTextValueSuffix(" dB");
+    gainSlider_.setColour(juce::Slider::trackColourId, kAccent);
+    gainSlider_.setColour(juce::Slider::thumbColourId, kAccent);
+    gainSlider_.setColour(juce::Slider::backgroundColourId, kBorder);
+    gainSlider_.setColour(juce::Slider::textBoxTextColourId, kTextMain);
+    gainSlider_.setColour(juce::Slider::textBoxOutlineColourId, kBorder);
     addAndMakeVisible(gainSlider_);
 
+    styleToggle(muteButton_);
+    styleToggle(fecButton_);
+    styleToggle(asrcButton_);
+    styleToggle(dscpButton_);
+    styleToggle(discoveryButton_);
+
+    fecButton_.onClick = [this] { if (processor_.isStreamRunning()) processor_.startStream(); };
+    asrcButton_.onClick = [this] { if (processor_.isStreamRunning()) processor_.startStream(); };
+    dscpButton_.onClick = [this] { if (processor_.isStreamRunning()) processor_.startStream(); };
+    discoveryButton_.onClick = [this] { if (processor_.isStreamRunning()) processor_.startStream(); };
+
     addAndMakeVisible(muteButton_);
+    addAndMakeVisible(fecButton_);
+    addAndMakeVisible(asrcButton_);
+    addAndMakeVisible(dscpButton_);
+    addAndMakeVisible(discoveryButton_);
+
+    // Wire APVTS attachments so EVERY control drives real DSP parameters
+    codecAttach_     = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "codec", codecBox_);
+    bufferAttach_    = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "buffer", bufferBox_);
+    jitterAttach_    = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "jitter", jitterBox_);
+    bitrateAttach_   = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(processor_.apvts, "bitrate", bitrateSlider_);
+    gainAttach_      = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(processor_.apvts, "gain", gainSlider_);
+    muteAttach_      = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "mute", muteButton_);
+    fecAttach_       = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "fec", fecButton_);
+    asrcAttach_      = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "asrc", asrcButton_);
+    dscpAttach_      = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "dscp", dscpButton_);
+    discoveryAttach_ = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "discovery", discoveryButton_);
+
     startTimerHz(30);
 }
 
+void LanBridgeAudioProcessorEditor::styleDarkEditor(juce::TextEditor& ed, const juce::String& placeholder) {
+    ed.setColour(juce::TextEditor::backgroundColourId, kBgRecess);
+    ed.setColour(juce::TextEditor::textColourId, kTextMain);
+    ed.setColour(juce::TextEditor::outlineColourId, kBorder);
+    ed.setColour(juce::TextEditor::focusedOutlineColourId, kAccent);
+    ed.setTextToShowWhenEmpty(placeholder, kTextDim);
+    ed.setFont(juce::FontOptions(13.0f));
+}
+
+void LanBridgeAudioProcessorEditor::styleDarkCombo(juce::ComboBox& box) {
+    box.setColour(juce::ComboBox::backgroundColourId, kBgRecess);
+    box.setColour(juce::ComboBox::textColourId, kTextMain);
+    box.setColour(juce::ComboBox::outlineColourId, kBorder);
+    box.setColour(juce::ComboBox::arrowColourId, kTextMuted);
+}
+
+void LanBridgeAudioProcessorEditor::styleToggle(juce::ToggleButton& btn) {
+    btn.setColour(juce::ToggleButton::textColourId, kTextMain);
+    btn.setColour(juce::ToggleButton::tickColourId, kAccent);
+    btn.setColour(juce::ToggleButton::tickDisabledColourId, kTextDim);
+}
+
+void LanBridgeAudioProcessorEditor::setMode(bool isTx) {
+    if (auto* param = processor_.apvts.getParameter("mode")) {
+        param->beginChangeGesture();
+        param->setValueNotifyingHost(isTx ? 0.0f : 1.0f);
+        param->endChangeGesture();
+    }
+    processor_.applyNetworkSettings(
+        hostEditor_.getText(),
+        portEditor_.getText().getIntValue(),
+        nameEditor_.getText(),
+        pskEditor_.getText()
+    );
+    feedbackText_ = isTx ? "Switched to TX Sender" : "Switched to RX Receiver";
+    feedbackTimer_ = 75;
+    repaint();
+}
+
+void LanBridgeAudioProcessorEditor::applyNetworkFromUi() {
+    const int port = juce::jlimit(1024, 65535, portEditor_.getText().getIntValue() > 0
+                                               ? portEditor_.getText().getIntValue()
+                                               : 49160);
+    portEditor_.setText(juce::String(port), false);
+
+    processor_.applyNetworkSettings(
+        hostEditor_.getText(),
+        port,
+        nameEditor_.getText(),
+        pskEditor_.getText()
+    );
+    feedbackText_ = "Applied: " + processor_.transport.getActiveHost() + ":" + juce::String(processor_.transport.getActivePort());
+    feedbackTimer_ = 90;
+    repaint();
+}
+
+void LanBridgeAudioProcessorEditor::refreshDiscoveredStreams() {
+    auto streams = processor_.transport.getDiscoveredStreams();
+    lastStreams_ = streams;
+    const int prevSel = discoveredBox_.getSelectedId();
+    discoveredBox_.clear(juce::dontSendNotification);
+    for (int i = 0; i < static_cast<int>(streams.size()); ++i) {
+        const auto& s = streams[static_cast<size_t>(i)];
+        discoveredBox_.addItem(s.name + " (" + s.hostIp + ":" + juce::String(s.port) + ")", i + 1);
+    }
+    if (prevSel > 0 && prevSel <= discoveredBox_.getNumItems())
+        discoveredBox_.setSelectedId(prevSel, juce::dontSendNotification);
+}
+
 void LanBridgeAudioProcessorEditor::timerCallback() {
-    displayPeakL_ = juce::jmax(displayPeakL_ * 0.85f, processor_.meterPeakL.load());
-    displayPeakR_ = juce::jmax(displayPeakR_ * 0.85f, processor_.meterPeakR.load());
-    displayCorr_ = displayCorr_ * 0.8f + processor_.meterCorrelation.load() * 0.2f;
+    const float rawL = processor_.meterPeakL.load(std::memory_order_relaxed);
+    const float rawR = processor_.meterPeakR.load(std::memory_order_relaxed);
+    displayPeakL_ = juce::jmax(displayPeakL_ * 0.84f, rawL);
+    displayPeakR_ = juce::jmax(displayPeakR_ * 0.84f, rawR);
+    displayCorr_ = displayCorr_ * 0.82f + processor_.meterCorrelation.load(std::memory_order_relaxed) * 0.18f;
+
+    if (rawL >= holdPeakL_) { holdPeakL_ = rawL; holdDecayL_ = 30; }
+    else if (holdDecayL_ > 0) --holdDecayL_;
+    else holdPeakL_ *= 0.92f;
+
+    if (rawR >= holdPeakR_) { holdPeakR_ = rawR; holdDecayR_ = 30; }
+    else if (holdDecayR_ > 0) --holdDecayR_;
+    else holdPeakR_ *= 0.92f;
+
+    // Button visual state sync
+    const bool isTx = processor_.apvts.getRawParameterValue("mode")->load() < 0.5f;
+    txButton_.setColour(juce::TextButton::buttonColourId, isTx ? kAccent : kBgRecess);
+    txButton_.setColour(juce::TextButton::textColourOffId, isTx ? kBgCanvas : kTextMuted);
+    rxButton_.setColour(juce::TextButton::buttonColourId, !isTx ? kAccent : kBgRecess);
+    rxButton_.setColour(juce::TextButton::textColourOffId, !isTx ? kBgCanvas : kTextMuted);
+
+    const bool running = processor_.isStreamRunning();
+    startStopButton_.setButtonText(running ? "STOP" : "START");
+    startStopButton_.setColour(juce::TextButton::buttonColourId, running ? juce::Colour(0xff3a1d20) : juce::Colour(0xff183524));
+    startStopButton_.setColour(juce::TextButton::textColourOffId, running ? juce::Colour(0xfffca5a5) : kGreen);
+
+    // Live bitrate calculation every ~500 ms
+    const int64_t now = juce::Time::currentTimeMillis();
+    const uint64_t curBytes = processor_.transport.getBytesTransferred();
+    if (now - prevRateMs_ >= 500) {
+        const double dtSec = static_cast<double>(now - prevRateMs_) / 1000.0;
+        const double deltaBytes = curBytes >= prevBytes_ ? static_cast<double>(curBytes - prevBytes_) : 0.0;
+        liveKbps_ = static_cast<float>((deltaBytes * 8.0 / 1000.0) / (std::max)(0.1, dtSec));
+        prevBytes_ = curBytes;
+        prevRateMs_ = now;
+    }
+
+    if (++discoveryTick_ >= 60) {
+        discoveryTick_ = 0;
+        refreshDiscoveredStreams();
+    }
+
+    if (feedbackTimer_ > 0) --feedbackTimer_;
+
     repaint();
 }
 
 void LanBridgeAudioProcessorEditor::paint(juce::Graphics& g) {
-    g.fillAll(juce::Colour(0xff0f1115));
+    g.fillAll(kBgCanvas);
 
-    g.setColour(juce::Colour(0xffe6e9ef));
+    // Top Header Bar
+    g.setColour(kBgPanel);
+    g.fillRect(0, 0, getWidth(), 56);
+    g.setColour(kBorder);
+    g.drawHorizontalLine(56, 0.0f, static_cast<float>(getWidth()));
+
+    g.setColour(kTextMain);
     g.setFont(juce::FontOptions(20.0f, juce::Font::bold));
-    g.drawText("LanBridge", 24, 20, 240, 28, juce::Justification::left);
+    g.drawText("LanBridge", 20, 10, 140, 24, juce::Justification::left);
 
-    g.setColour(juce::Colour(0xff9aa3b2));
-    g.setFont(juce::FontOptions(12.0f));
-    g.drawText("239.255.10.10:49160  ·  PCM24  ·  48000 Hz",
-               24, 50, 400, 18, juce::Justification::left);
+    const bool running = processor_.isStreamRunning();
+    const bool isTx = processor_.apvts.getRawParameterValue("mode")->load() < 0.5f;
+    g.setColour(running ? (isTx ? kAccent : kGreen) : kRed);
+    g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
+    const juce::String statusText = running
+        ? (isTx ? "TX ACTIVE  ->  " : "RX ACTIVE  <-  ")
+            + processor_.transport.getActiveHost() + ":" + juce::String(processor_.transport.getActivePort())
+        : "STOPPED";
+    g.drawText(statusText, 20, 33, 390, 16, juce::Justification::left);
 
-    auto drawMeter = [&](int y, float peak, const juce::String& label) {
-        g.setColour(juce::Colour(0xff9aa3b2));
-        g.drawText(label, 24, y, 20, 16, juce::Justification::left);
-        g.setColour(juce::Colour(0xff1c2029));
-        g.fillRoundedRectangle(48.0f, static_cast<float>(y + 3), 508.0f, 10.0f, 3.0f);
-        const float w = juce::jlimit(0.0f, 1.0f, peak) * 508.0f;
-        g.setColour(peak > 0.98f ? juce::Colour(0xffef4444) : juce::Colour(0xffe5a93b));
-        g.fillRoundedRectangle(48.0f, static_cast<float>(y + 3), w, 10.0f, 3.0f);
+    // Card 1: Network & Routing
+    g.setColour(kBgPanel);
+    g.fillRoundedRectangle(20.0f, 70.0f, 680.0f, 152.0f, 10.0f);
+    g.setColour(kBorder);
+    g.drawRoundedRectangle(20.0f, 70.0f, 680.0f, 152.0f, 10.0f, 1.0f);
+
+    g.setColour(kTextMain);
+    g.setFont(juce::FontOptions(13.0f, juce::Font::bold));
+    g.drawText("Network Routing", 36, 80, 180, 20, juce::Justification::left);
+
+    g.setColour(kTextMuted);
+    g.setFont(juce::FontOptions(11.0f));
+    g.drawText("This PC LAN IP: " + localIpText_, 320, 80, 364, 20, juce::Justification::right);
+
+    g.setColour(kTextDim);
+    g.drawText("Destination / Multicast IP", 36, 104, 200, 14, juce::Justification::left);
+    g.drawText("UDP Port", 244, 104, 90, 14, juce::Justification::left);
+    g.drawText("Stream Name", 342, 104, 140, 14, juce::Justification::left);
+    g.drawText("PSK Key (optional)", 490, 104, 120, 14, juce::Justification::left);
+    g.drawText("Auto-Discovered LAN Streams", 36, 158, 260, 14, juce::Justification::left);
+
+    if (feedbackTimer_ > 0 && feedbackText_.isNotEmpty()) {
+        g.setColour(kGreen);
+        g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
+        g.drawText(feedbackText_, 360, 158, 324, 16, juce::Justification::right);
+    }
+
+    // Card 2: Audio & Codec
+    g.setColour(kBgPanel);
+    g.fillRoundedRectangle(20.0f, 236.0f, 680.0f, 138.0f, 10.0f);
+    g.setColour(kBorder);
+    g.drawRoundedRectangle(20.0f, 236.0f, 680.0f, 138.0f, 10.0f, 1.0f);
+
+    g.setColour(kTextMain);
+    g.setFont(juce::FontOptions(13.0f, juce::Font::bold));
+    g.drawText("Codec & Audio Engine", 36, 246, 220, 20, juce::Justification::left);
+
+    g.setColour(kTextDim);
+    g.setFont(juce::FontOptions(11.0f));
+    g.drawText("Codec", 36, 270, 140, 14, juce::Justification::left);
+    g.drawText("Buffer / Packet", 204, 270, 110, 14, juce::Justification::left);
+    g.drawText("Jitter Buffer", 322, 270, 100, 14, juce::Justification::left);
+    g.drawText("Opus Bitrate", 434, 270, 100, 14, juce::Justification::left);
+    g.drawText("Trim Gain", 36, 320, 80, 14, juce::Justification::left);
+
+    // Card 3: Live Meters & Telemetry
+    g.setColour(kBgPanel);
+    g.fillRoundedRectangle(20.0f, 388.0f, 680.0f, 116.0f, 10.0f);
+    g.setColour(kBorder);
+    g.drawRoundedRectangle(20.0f, 388.0f, 680.0f, 116.0f, 10.0f, 1.0f);
+
+    auto drawMeter = [&](int y, float peak, float hold, const juce::String& label) {
+        const float x = 58.0f;
+        const float mw = 560.0f;
+        g.setColour(kTextMuted);
+        g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
+        g.drawText(label, 36, y - 2, 18, 16, juce::Justification::left);
+
+        g.setColour(kBgRecess);
+        g.fillRoundedRectangle(x, static_cast<float>(y), mw, 11.0f, 3.0f);
+
+        const float db = peak > 0.0001f ? juce::jlimit(-60.0f, 6.0f, 20.0f * std::log10(peak)) : -60.0f;
+        const float norm = juce::jlimit(0.0f, 1.0f, (db + 60.0f) / 60.0f);
+        const int segs = 48;
+        const float segW = mw / static_cast<float>(segs);
+        const int activeSegs = static_cast<int>(std::round(norm * static_cast<float>(segs)));
+
+        for (int i = 0; i < activeSegs; ++i) {
+            const float ratio = static_cast<float>(i) / static_cast<float>(segs);
+            g.setColour(ratio > 0.92f ? kRed : (ratio > 0.78f ? kAccent : kGreen));
+            g.fillRect(x + i * segW + 1.0f, static_cast<float>(y) + 1.0f, segW - 2.0f, 9.0f);
+        }
+
+        if (hold > 0.001f) {
+            const float hDb = juce::jlimit(-60.0f, 6.0f, 20.0f * std::log10(hold));
+            const float hNorm = juce::jlimit(0.0f, 1.0f, (hDb + 60.0f) / 60.0f);
+            g.setColour(hDb > -1.0f ? kRed : kTextMain);
+            g.fillRect(x + hNorm * mw - 1.0f, static_cast<float>(y), 2.0f, 11.0f);
+        }
+
+        g.setColour(peak >= 0.99f ? kRed : kTextMain);
+        g.setFont(juce::FontOptions(11.0f));
+        g.drawText(db <= -59.0f ? "-inf dB" : juce::String(db, 1) + " dB",
+                   624, y - 2, 62, 16, juce::Justification::right);
     };
-    drawMeter(104, displayPeakL_, "L");
-    drawMeter(128, displayPeakR_, "R");
 
-    // Phase correlation bar (-1 .. +1)
-    g.setColour(juce::Colour(0xff1c2029));
-    g.fillRoundedRectangle(48.0f, 158.0f, 508.0f, 6.0f, 2.0f);
-    const float cx = 48.0f + ((displayCorr_ + 1.0f) * 0.5f) * 508.0f;
-    g.setColour(displayCorr_ < 0.0f ? juce::Colour(0xffef4444) : juce::Colour(0xff22c55e));
-    g.fillEllipse(cx - 4.0f, 157.0f, 8.0f, 8.0f);
+    drawMeter(404, displayPeakL_, holdPeakL_, "L");
+    drawMeter(424, displayPeakR_, holdPeakR_, "R");
 
-    g.setColour(juce::Colour(0xff6c7587));
-    g.drawText("Pkts: " + juce::String(processor_.transport.getPacketsTransferred())
-             + "  ·  Lost: " + juce::String(processor_.transport.getDroppedPackets())
-             + "  ·  Corr: " + juce::String(displayCorr_, 2),
-               24, 254, 480, 20, juce::Justification::left);
+    // Phase Correlation bar
+    g.setColour(kTextMuted);
+    g.setFont(juce::FontOptions(10.5f));
+    g.drawText("Phase", 36, 444, 38, 12, juce::Justification::left);
+    g.setColour(kBgRecess);
+    g.fillRoundedRectangle(76.0f, 447.0f, 542.0f, 6.0f, 2.0f);
+    g.setColour(kBorder);
+    g.fillRect(76.0f + 271.0f, 445.0f, 1.0f, 10.0f);
+    const float cx = 76.0f + ((juce::jlimit(-1.0f, 1.0f, displayCorr_) + 1.0f) * 0.5f) * 542.0f;
+    g.setColour(displayCorr_ < 0.0f ? kRed : kGreen);
+    g.fillRect(cx - 3.0f, 445.0f, 6.0f, 10.0f);
+    g.setColour(kTextMain);
+    g.drawText(juce::String(displayCorr_, 2), 624, 443, 62, 14, juce::Justification::right);
+
+    // Bottom live telemetry strip
+    const int fifoPct = static_cast<int>(
+        (static_cast<float>(processor_.transport.getFifoReadySamples())
+         / static_cast<float>(processor_.transport.getFifoCapacitySamples())) * 100.0f);
+    const juce::String telemetry =
+        "Pkts: " + juce::String(processor_.transport.getPacketsTransferred())
+        + "   |   Rate: " + juce::String(liveKbps_, 0) + " kbps"
+        + "   |   Lost: " + juce::String(processor_.transport.getDroppedPackets())
+        + "   |   Overruns: " + juce::String(processor_.transport.getOverruns())
+        + "   |   FIFO: " + juce::String(fifoPct) + "%"
+        + "   |   Est. Latency: " + juce::String(processor_.getEstimatedLatencyMs(), 2) + " ms"
+        + "   |   SR: " + juce::String(processor_.getCurrentSampleRate() / 1000.0, 1) + " kHz";
+
+    g.setColour(kTextMuted);
+    g.setFont(juce::FontOptions(11.0f));
+    g.drawText(telemetry, 36, 474, 650, 18, juce::Justification::left);
 }
 
 void LanBridgeAudioProcessorEditor::resized() {
-    codecBox_.setBounds(24, 198, 160, 30);
-    gainSlider_.setBounds(200, 198, 250, 30);
-    muteButton_.setBounds(468, 198, 88, 30);
+    // Header buttons
+    txButton_.setBounds(418, 13, 94, 30);
+    rxButton_.setBounds(518, 13, 94, 30);
+    startStopButton_.setBounds(620, 13, 80, 30);
+
+    // Network row
+    hostEditor_.setBounds(36, 121, 200, 28);
+    portEditor_.setBounds(244, 121, 90, 28);
+    nameEditor_.setBounds(342, 121, 140, 28);
+    pskEditor_.setBounds(490, 121, 124, 28);
+    applyButton_.setBounds(622, 121, 62, 28);
+    discoveredBox_.setBounds(36, 176, 648, 28);
+
+    // Codec row
+    codecBox_.setBounds(36, 287, 160, 26);
+    bufferBox_.setBounds(204, 287, 110, 26);
+    jitterBox_.setBounds(322, 287, 102, 26);
+    bitrateSlider_.setBounds(434, 287, 250, 26);
+
+    // Gain + toggles row
+    gainSlider_.setBounds(36, 336, 212, 24);
+    muteButton_.setBounds(256, 336, 62, 24);
+    fecButton_.setBounds(322, 336, 84, 24);
+    asrcButton_.setBounds(410, 336, 90, 24);
+    dscpButton_.setBounds(504, 336, 86, 24);
+    discoveryButton_.setBounds(594, 336, 98, 24);
 }
