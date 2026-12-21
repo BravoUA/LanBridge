@@ -70,10 +70,19 @@ LanBridgeAudioProcessorEditor::LanBridgeAudioProcessorEditor(LanBridgeAudioProce
         const int idx = discoveredBox_.getSelectedItemIndex();
         if (idx >= 0 && idx < static_cast<int>(lastStreams_.size())) {
             const auto& s = lastStreams_[static_cast<size_t>(idx)];
-            hostEditor_.setText(s.hostIp, false);
-            portEditor_.setText(juce::String(s.port), false);
-            nameEditor_.setText(s.name, false);
-            setMode(false);
+            hostEditor_.setText(s.hostIp, juce::dontSendNotification);
+            hostEditor_.setCaretPosition(0);
+            portEditor_.setText(juce::String(s.port), juce::dontSendNotification);
+            nameEditor_.setText(s.name, juce::dontSendNotification);
+            hostEditor_.repaint();
+            portEditor_.repaint();
+            nameEditor_.repaint();
+
+            if (auto* param = processor_.apvts.getParameter("mode")) {
+                param->beginChangeGesture();
+                param->setValueNotifyingHost(1.0f); // Switch to RX Receiver without double-restarting transport
+                param->endChangeGesture();
+            }
             applyNetworkFromUi();
         }
     };
@@ -220,15 +229,28 @@ void LanBridgeAudioProcessorEditor::applyNetworkFromUi() {
 
 void LanBridgeAudioProcessorEditor::refreshDiscoveredStreams() {
     auto streams = processor_.transport.getDiscoveredStreams();
+    const int prevIdx = discoveredBox_.getSelectedItemIndex();
+    juce::String prevKey;
+    if (prevIdx >= 0 && prevIdx < static_cast<int>(lastStreams_.size())) {
+        const auto& prev = lastStreams_[static_cast<size_t>(prevIdx)];
+        prevKey = prev.senderIp + "|" + prev.hostIp + "|" + juce::String(prev.port) + "|" + prev.name;
+    }
+
     lastStreams_ = streams;
-    const int prevSel = discoveredBox_.getSelectedId();
     discoveredBox_.clear(juce::dontSendNotification);
+    int matchedId = 0;
     for (int i = 0; i < static_cast<int>(streams.size()); ++i) {
         const auto& s = streams[static_cast<size_t>(i)];
-        discoveredBox_.addItem(s.name + " (" + s.hostIp + ":" + juce::String(s.port) + ")", i + 1);
+        const juce::String label = (s.senderIp.isNotEmpty() && s.senderIp != s.hostIp)
+            ? (s.name + " (" + s.senderIp + " -> " + s.hostIp + ":" + juce::String(s.port) + ")")
+            : (s.name + " (" + s.hostIp + ":" + juce::String(s.port) + ")");
+        discoveredBox_.addItem(label, i + 1);
+        const juce::String key = s.senderIp + "|" + s.hostIp + "|" + juce::String(s.port) + "|" + s.name;
+        if (prevKey.isNotEmpty() && key == prevKey)
+            matchedId = i + 1;
     }
-    if (prevSel > 0 && prevSel <= discoveredBox_.getNumItems())
-        discoveredBox_.setSelectedId(prevSel, juce::dontSendNotification);
+    if (matchedId > 0)
+        discoveredBox_.setSelectedId(matchedId, juce::dontSendNotification);
 }
 
 void LanBridgeAudioProcessorEditor::timerCallback() {

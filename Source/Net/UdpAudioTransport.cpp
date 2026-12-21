@@ -76,12 +76,46 @@ void UdpAudioTransport::startSender(const TransportConfig& cfg) {
         }
         // Multicast TTL=2 keeps stream strictly inside local LAN subnets
         const int ttl = 2;
+        const int loop = 1;
 #if defined(_WIN32)
         setsockopt(static_cast<SOCKET>(rawSock), IPPROTO_IP, IP_MULTICAST_TTL,
                    reinterpret_cast<const char*>(&ttl), sizeof(ttl));
+        setsockopt(static_cast<SOCKET>(rawSock), IPPROTO_IP, IP_MULTICAST_LOOP,
+                   reinterpret_cast<const char*>(&loop), sizeof(loop));
 #else
         setsockopt(rawSock, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
+        setsockopt(rawSock, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
 #endif
+        if (isMulticastIp(activeHost_)) {
+            juce::Array<juce::IPAddress> addrs;
+            juce::IPAddress::findAllAddresses(addrs, false);
+            juce::String chosenIp;
+            for (const auto& ip : addrs) {
+                const auto s = ip.toString();
+                const auto parts = juce::StringArray::fromTokens(s, ".", "");
+                if (parts.size() != 4) continue;
+                const int o0 = parts[0].getIntValue();
+                const int o1 = parts[1].getIntValue();
+                if (o0 == 0 || o0 == 127 || o0 >= 224) continue;
+                if (o0 == 169 && o1 == 254) continue;
+                const bool isPrivate = (o0 == 192 && o1 == 168)
+                                    || (o0 == 10)
+                                    || (o0 == 172 && o1 >= 16 && o1 <= 31);
+                if (isPrivate) { chosenIp = s; break; }
+                if (chosenIp.isEmpty()) chosenIp = s;
+            }
+            if (chosenIp.isNotEmpty()) {
+                struct in_addr ifAddr {};
+                if (inet_pton(AF_INET, chosenIp.toRawUTF8(), &ifAddr) == 1) {
+#if defined(_WIN32)
+                    setsockopt(static_cast<SOCKET>(rawSock), IPPROTO_IP, IP_MULTICAST_IF,
+                               reinterpret_cast<const char*>(&ifAddr), sizeof(ifAddr));
+#else
+                    setsockopt(rawSock, IPPROTO_IP, IP_MULTICAST_IF, &ifAddr, sizeof(ifAddr));
+#endif
+                }
+            }
+        }
     }
 
     active_.store(true, std::memory_order_relaxed);
@@ -124,15 +158,35 @@ void UdpAudioTransport::startReceiver(const TransportConfig& cfg) {
     // Join multicast group when listening on 224.0.0.0 - 239.255.255.255
     const auto rawSock = socket_->getRawSocketHandle();
     if (rawSock >= 0 && isMulticastIp(activeHost_)) {
-        struct ip_mreq mreq {};
-        inet_pton(AF_INET, activeHost_.toRawUTF8(), &mreq.imr_multiaddr);
-        mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+        auto joinOnInterface = [&](uint32_t ifaceAddr) {
+            struct ip_mreq mreq {};
+            inet_pton(AF_INET, activeHost_.toRawUTF8(), &mreq.imr_multiaddr);
+            mreq.imr_interface.s_addr = ifaceAddr;
 #if defined(_WIN32)
-        setsockopt(static_cast<SOCKET>(rawSock), IPPROTO_IP, IP_ADD_MEMBERSHIP,
-                   reinterpret_cast<const char*>(&mreq), sizeof(mreq));
+            setsockopt(static_cast<SOCKET>(rawSock), IPPROTO_IP, IP_ADD_MEMBERSHIP,
+                       reinterpret_cast<const char*>(&mreq), sizeof(mreq));
 #else
-        setsockopt(rawSock, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
+            setsockopt(rawSock, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
 #endif
+        };
+
+        joinOnInterface(htonl(INADDR_ANY));
+
+        juce::Array<juce::IPAddress> addrs;
+        juce::IPAddress::findAllAddresses(addrs, false);
+        for (const auto& ip : addrs) {
+            const auto s = ip.toString();
+            const auto parts = juce::StringArray::fromTokens(s, ".", "");
+            if (parts.size() != 4) continue;
+            const int o0 = parts[0].getIntValue();
+            const int o1 = parts[1].getIntValue();
+            if (o0 == 0 || o0 == 127 || o0 >= 224) continue;
+            if (o0 == 169 && o1 == 254) continue; // skip APIPA/link-local
+            struct in_addr addr {};
+            if (inet_pton(AF_INET, s.toRawUTF8(), &addr) == 1) {
+                joinOnInterface(addr.s_addr);
+            }
+        }
     }
 
     if (enableDiscovery_) {
@@ -198,7 +252,7 @@ void UdpAudioTransport::run() {
 
             const int64_t now = juce::Time::currentTimeMillis();
             if (enableDiscovery_ && now - lastBeaconMs_ > 2000) {
-                discovery_.sendBeacon(streamName_, activePort_, settings.codec, settings.channels, settings.sampleRate);
+                discovery_.sendBeacon(streamName_, activeHost_, activePort_, settings.codec, settings.channels, settings.sampleRate);
                 lastBeaconMs_ = now;
             }
 

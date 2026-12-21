@@ -8,7 +8,8 @@ namespace lanbridge {
 
 struct DiscoveredStream {
     juce::String name;
-    juce::String hostIp;
+    juce::String hostIp;   // Address RX must listen on (multicast group if TX is multicast, else sender IP)
+    juce::String senderIp; // Actual sender PC LAN IP
     uint16_t port = kDefaultPort;
     CodecId codec = CodecId::PCM24;
     uint8_t channels = 2;
@@ -21,8 +22,8 @@ class LanDiscovery {
 public:
     LanDiscovery() = default;
 
-    void sendBeacon(const juce::String& streamName, uint16_t streamPort,
-                    CodecId codec, uint8_t channels, uint32_t sampleRate) {
+    void sendBeacon(const juce::String& streamName, const juce::String& targetHost,
+                    uint16_t streamPort, CodecId codec, uint8_t channels, uint32_t sampleRate) {
         DiscoveryBeacon beacon {};
         beacon.magic = kBeaconMagic;
         beacon.streamPort = streamPort;
@@ -31,6 +32,20 @@ public:
         beacon.sampleRate = sampleRate;
         streamName.copyToUTF8(beacon.streamName, sizeof(beacon.streamName));
         juce::SystemStats::getComputerName().copyToUTF8(beacon.hostLabel, sizeof(beacon.hostLabel));
+
+        const auto parts = juce::StringArray::fromTokens(targetHost.trim(), ".", "");
+        if (parts.size() == 4) {
+            const int o0 = parts[0].getIntValue();
+            const int o1 = parts[1].getIntValue();
+            const int o2 = parts[2].getIntValue();
+            const int o3 = parts[3].getIntValue();
+            if (o0 >= 224 && o0 <= 239 && o1 >= 0 && o1 <= 255 && o2 >= 0 && o2 <= 255 && o3 >= 0 && o3 <= 255) {
+                beacon.groupIp[0] = static_cast<uint8_t>(o0);
+                beacon.groupIp[1] = static_cast<uint8_t>(o1);
+                beacon.groupIp[2] = static_cast<uint8_t>(o2);
+                beacon.groupIp[3] = static_cast<uint8_t>(o3);
+            }
+        }
 
         juce::DatagramSocket sock(true);
         sock.write("255.255.255.255", kDiscoveryPort, &beacon, sizeof(beacon));
@@ -43,11 +58,22 @@ public:
         const int n = rxSock.read(&beacon, sizeof(beacon), false, senderIp, senderPort);
         if (n != sizeof(beacon) || beacon.magic != kBeaconMagic) return;
 
+        beacon.streamName[sizeof(beacon.streamName) - 1] = '\0';
+        const juce::String streamName = juce::String::fromUTF8(beacon.streamName);
+
+        juce::String targetIp = senderIp;
+        if (beacon.groupIp[0] >= 224 && beacon.groupIp[0] <= 239) {
+            targetIp = juce::String(beacon.groupIp[0]) + "."
+                     + juce::String(beacon.groupIp[1]) + "."
+                     + juce::String(beacon.groupIp[2]) + "."
+                     + juce::String(beacon.groupIp[3]);
+        }
+
         const int64_t now = juce::Time::currentTimeMillis();
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto& s : streams_) {
-            if (s.hostIp == senderIp && s.port == beacon.streamPort) {
-                s.name = juce::String::fromUTF8(beacon.streamName);
+            if (s.senderIp == senderIp && s.hostIp == targetIp && s.port == beacon.streamPort) {
+                s.name = streamName;
                 s.codec = static_cast<CodecId>(beacon.codec);
                 s.channels = beacon.channels;
                 s.sampleRate = beacon.sampleRate;
@@ -56,7 +82,8 @@ public:
             }
         }
         streams_.push_back({
-            juce::String::fromUTF8(beacon.streamName),
+            streamName,
+            targetIp,
             senderIp,
             beacon.streamPort,
             static_cast<CodecId>(beacon.codec),

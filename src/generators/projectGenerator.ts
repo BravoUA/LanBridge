@@ -263,7 +263,8 @@ struct DiscoveryBeacon {
     uint8_t  channels;       // 1, 2, or 4
     uint32_t sampleRate;     // Hz
     char     streamName[32]; // Null-terminated UTF-8 name
-    char     hostLabel[24];  // Sender machine name
+    char     hostLabel[20];  // Sender machine name
+    uint8_t  groupIp[4];     // Multicast destination IPv4 (0.0.0.0 = unicast sender IP)
 };
 #pragma pack(pop)
 
@@ -447,7 +448,8 @@ namespace lanbridge {
 
 struct DiscoveredStream {
     juce::String name;
-    juce::String hostIp;
+    juce::String hostIp;   // Address RX must listen on (multicast group if TX is multicast, else sender IP)
+    juce::String senderIp; // Actual sender PC LAN IP
     uint16_t port = kDefaultPort;
     CodecId codec = CodecId::PCM24;
     uint8_t channels = 2;
@@ -460,8 +462,8 @@ class LanDiscovery {
 public:
     LanDiscovery() = default;
 
-    void sendBeacon(const juce::String& streamName, uint16_t streamPort,
-                    CodecId codec, uint8_t channels, uint32_t sampleRate) {
+    void sendBeacon(const juce::String& streamName, const juce::String& targetHost,
+                    uint16_t streamPort, CodecId codec, uint8_t channels, uint32_t sampleRate) {
         DiscoveryBeacon beacon {};
         beacon.magic = kBeaconMagic;
         beacon.streamPort = streamPort;
@@ -470,6 +472,20 @@ public:
         beacon.sampleRate = sampleRate;
         streamName.copyToUTF8(beacon.streamName, sizeof(beacon.streamName));
         juce::SystemStats::getComputerName().copyToUTF8(beacon.hostLabel, sizeof(beacon.hostLabel));
+
+        const auto parts = juce::StringArray::fromTokens(targetHost.trim(), ".", "");
+        if (parts.size() == 4) {
+            const int o0 = parts[0].getIntValue();
+            const int o1 = parts[1].getIntValue();
+            const int o2 = parts[2].getIntValue();
+            const int o3 = parts[3].getIntValue();
+            if (o0 >= 224 && o0 <= 239 && o1 >= 0 && o1 <= 255 && o2 >= 0 && o2 <= 255 && o3 >= 0 && o3 <= 255) {
+                beacon.groupIp[0] = static_cast<uint8_t>(o0);
+                beacon.groupIp[1] = static_cast<uint8_t>(o1);
+                beacon.groupIp[2] = static_cast<uint8_t>(o2);
+                beacon.groupIp[3] = static_cast<uint8_t>(o3);
+            }
+        }
 
         juce::DatagramSocket sock(true);
         sock.write("255.255.255.255", kDiscoveryPort, &beacon, sizeof(beacon));
@@ -482,11 +498,22 @@ public:
         const int n = rxSock.read(&beacon, sizeof(beacon), false, senderIp, senderPort);
         if (n != sizeof(beacon) || beacon.magic != kBeaconMagic) return;
 
+        beacon.streamName[sizeof(beacon.streamName) - 1] = '\\0';
+        const juce::String streamName = juce::String::fromUTF8(beacon.streamName);
+
+        juce::String targetIp = senderIp;
+        if (beacon.groupIp[0] >= 224 && beacon.groupIp[0] <= 239) {
+            targetIp = juce::String(beacon.groupIp[0]) + "."
+                     + juce::String(beacon.groupIp[1]) + "."
+                     + juce::String(beacon.groupIp[2]) + "."
+                     + juce::String(beacon.groupIp[3]);
+        }
+
         const int64_t now = juce::Time::currentTimeMillis();
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto& s : streams_) {
-            if (s.hostIp == senderIp && s.port == beacon.streamPort) {
-                s.name = juce::String::fromUTF8(beacon.streamName);
+            if (s.senderIp == senderIp && s.hostIp == targetIp && s.port == beacon.streamPort) {
+                s.name = streamName;
                 s.codec = static_cast<CodecId>(beacon.codec);
                 s.channels = beacon.channels;
                 s.sampleRate = beacon.sampleRate;
@@ -495,7 +522,8 @@ public:
             }
         }
         streams_.push_back({
-            juce::String::fromUTF8(beacon.streamName),
+            streamName,
+            targetIp,
             senderIp,
             beacon.streamPort,
             static_cast<CodecId>(beacon.codec),
@@ -980,12 +1008,46 @@ void UdpAudioTransport::startSender(const TransportConfig& cfg) {
         }
         // Multicast TTL=2 keeps stream strictly inside local LAN subnets
         const int ttl = 2;
+        const int loop = 1;
 #if defined(_WIN32)
         setsockopt(static_cast<SOCKET>(rawSock), IPPROTO_IP, IP_MULTICAST_TTL,
                    reinterpret_cast<const char*>(&ttl), sizeof(ttl));
+        setsockopt(static_cast<SOCKET>(rawSock), IPPROTO_IP, IP_MULTICAST_LOOP,
+                   reinterpret_cast<const char*>(&loop), sizeof(loop));
 #else
         setsockopt(rawSock, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
+        setsockopt(rawSock, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
 #endif
+        if (isMulticastIp(activeHost_)) {
+            juce::Array<juce::IPAddress> addrs;
+            juce::IPAddress::findAllAddresses(addrs, false);
+            juce::String chosenIp;
+            for (const auto& ip : addrs) {
+                const auto s = ip.toString();
+                const auto parts = juce::StringArray::fromTokens(s, ".", "");
+                if (parts.size() != 4) continue;
+                const int o0 = parts[0].getIntValue();
+                const int o1 = parts[1].getIntValue();
+                if (o0 == 0 || o0 == 127 || o0 >= 224) continue;
+                if (o0 == 169 && o1 == 254) continue;
+                const bool isPrivate = (o0 == 192 && o1 == 168)
+                                    || (o0 == 10)
+                                    || (o0 == 172 && o1 >= 16 && o1 <= 31);
+                if (isPrivate) { chosenIp = s; break; }
+                if (chosenIp.isEmpty()) chosenIp = s;
+            }
+            if (chosenIp.isNotEmpty()) {
+                struct in_addr ifAddr {};
+                if (inet_pton(AF_INET, chosenIp.toRawUTF8(), &ifAddr) == 1) {
+#if defined(_WIN32)
+                    setsockopt(static_cast<SOCKET>(rawSock), IPPROTO_IP, IP_MULTICAST_IF,
+                               reinterpret_cast<const char*>(&ifAddr), sizeof(ifAddr));
+#else
+                    setsockopt(rawSock, IPPROTO_IP, IP_MULTICAST_IF, &ifAddr, sizeof(ifAddr));
+#endif
+                }
+            }
+        }
     }
 
     active_.store(true, std::memory_order_relaxed);
@@ -1028,15 +1090,35 @@ void UdpAudioTransport::startReceiver(const TransportConfig& cfg) {
     // Join multicast group when listening on 224.0.0.0 - 239.255.255.255
     const auto rawSock = socket_->getRawSocketHandle();
     if (rawSock >= 0 && isMulticastIp(activeHost_)) {
-        struct ip_mreq mreq {};
-        inet_pton(AF_INET, activeHost_.toRawUTF8(), &mreq.imr_multiaddr);
-        mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+        auto joinOnInterface = [&](uint32_t ifaceAddr) {
+            struct ip_mreq mreq {};
+            inet_pton(AF_INET, activeHost_.toRawUTF8(), &mreq.imr_multiaddr);
+            mreq.imr_interface.s_addr = ifaceAddr;
 #if defined(_WIN32)
-        setsockopt(static_cast<SOCKET>(rawSock), IPPROTO_IP, IP_ADD_MEMBERSHIP,
-                   reinterpret_cast<const char*>(&mreq), sizeof(mreq));
+            setsockopt(static_cast<SOCKET>(rawSock), IPPROTO_IP, IP_ADD_MEMBERSHIP,
+                       reinterpret_cast<const char*>(&mreq), sizeof(mreq));
 #else
-        setsockopt(rawSock, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
+            setsockopt(rawSock, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
 #endif
+        };
+
+        joinOnInterface(htonl(INADDR_ANY));
+
+        juce::Array<juce::IPAddress> addrs;
+        juce::IPAddress::findAllAddresses(addrs, false);
+        for (const auto& ip : addrs) {
+            const auto s = ip.toString();
+            const auto parts = juce::StringArray::fromTokens(s, ".", "");
+            if (parts.size() != 4) continue;
+            const int o0 = parts[0].getIntValue();
+            const int o1 = parts[1].getIntValue();
+            if (o0 == 0 || o0 == 127 || o0 >= 224) continue;
+            if (o0 == 169 && o1 == 254) continue; // skip APIPA/link-local
+            struct in_addr addr {};
+            if (inet_pton(AF_INET, s.toRawUTF8(), &addr) == 1) {
+                joinOnInterface(addr.s_addr);
+            }
+        }
     }
 
     if (enableDiscovery_) {
@@ -1102,7 +1184,7 @@ void UdpAudioTransport::run() {
 
             const int64_t now = juce::Time::currentTimeMillis();
             if (enableDiscovery_ && now - lastBeaconMs_ > 2000) {
-                discovery_.sendBeacon(streamName_, activePort_, settings.codec, settings.channels, settings.sampleRate);
+                discovery_.sendBeacon(streamName_, activeHost_, activePort_, settings.codec, settings.channels, settings.sampleRate);
                 lastBeaconMs_ = now;
             }
 
@@ -1382,14 +1464,27 @@ float ${targetName}AudioProcessor::getEstimatedLatencyMs() const {
 juce::String ${targetName}AudioProcessor::getLocalIpSummary() {
     juce::Array<juce::IPAddress> addrs;
     juce::IPAddress::findAllAddresses(addrs, false);
-    juce::StringArray lanIps;
+    juce::StringArray privateLanIps;
+    juce::StringArray otherIps;
     for (const auto& ip : addrs) {
         const auto s = ip.toString();
-        if (s != "127.0.0.1" && s.containsChar('.'))
-            lanIps.add(s);
+        const auto parts = juce::StringArray::fromTokens(s, ".", "");
+        if (parts.size() != 4) continue;
+        const int o0 = parts[0].getIntValue();
+        const int o1 = parts[1].getIntValue();
+        if (o0 == 0 || o0 == 127 || o0 >= 224) continue;
+        if (o0 == 169 && o1 == 254) continue; // skip APIPA/link-local
+        const bool isPrivate = (o0 == 192 && o1 == 168)
+                            || (o0 == 10)
+                            || (o0 == 172 && o1 >= 16 && o1 <= 31);
+        if (isPrivate)
+            privateLanIps.addIfNotAlreadyThere(s);
+        else
+            otherIps.addIfNotAlreadyThere(s);
     }
-    if (lanIps.isEmpty()) return "127.0.0.1";
-    return lanIps.joinIntoString(", ");
+    privateLanIps.addArray(otherIps);
+    if (privateLanIps.isEmpty()) return "127.0.0.1";
+    return privateLanIps.joinIntoString(", ");
 }
 
 lanbridge::TransportConfig ${targetName}AudioProcessor::buildTransportConfig() const {
@@ -1725,10 +1820,19 @@ ${targetName}AudioProcessorEditor::${targetName}AudioProcessorEditor(${targetNam
         const int idx = discoveredBox_.getSelectedItemIndex();
         if (idx >= 0 && idx < static_cast<int>(lastStreams_.size())) {
             const auto& s = lastStreams_[static_cast<size_t>(idx)];
-            hostEditor_.setText(s.hostIp, false);
-            portEditor_.setText(juce::String(s.port), false);
-            nameEditor_.setText(s.name, false);
-            setMode(false);
+            hostEditor_.setText(s.hostIp, juce::dontSendNotification);
+            hostEditor_.setCaretPosition(0);
+            portEditor_.setText(juce::String(s.port), juce::dontSendNotification);
+            nameEditor_.setText(s.name, juce::dontSendNotification);
+            hostEditor_.repaint();
+            portEditor_.repaint();
+            nameEditor_.repaint();
+
+            if (auto* param = processor_.apvts.getParameter("mode")) {
+                param->beginChangeGesture();
+                param->setValueNotifyingHost(1.0f); // Switch to RX Receiver without double-restarting transport
+                param->endChangeGesture();
+            }
             applyNetworkFromUi();
         }
     };
@@ -1875,15 +1979,28 @@ void ${targetName}AudioProcessorEditor::applyNetworkFromUi() {
 
 void ${targetName}AudioProcessorEditor::refreshDiscoveredStreams() {
     auto streams = processor_.transport.getDiscoveredStreams();
+    const int prevIdx = discoveredBox_.getSelectedItemIndex();
+    juce::String prevKey;
+    if (prevIdx >= 0 && prevIdx < static_cast<int>(lastStreams_.size())) {
+        const auto& prev = lastStreams_[static_cast<size_t>(prevIdx)];
+        prevKey = prev.senderIp + "|" + prev.hostIp + "|" + juce::String(prev.port) + "|" + prev.name;
+    }
+
     lastStreams_ = streams;
-    const int prevSel = discoveredBox_.getSelectedId();
     discoveredBox_.clear(juce::dontSendNotification);
+    int matchedId = 0;
     for (int i = 0; i < static_cast<int>(streams.size()); ++i) {
         const auto& s = streams[static_cast<size_t>(i)];
-        discoveredBox_.addItem(s.name + " (" + s.hostIp + ":" + juce::String(s.port) + ")", i + 1);
+        const juce::String label = (s.senderIp.isNotEmpty() && s.senderIp != s.hostIp)
+            ? (s.name + " (" + s.senderIp + " -> " + s.hostIp + ":" + juce::String(s.port) + ")")
+            : (s.name + " (" + s.hostIp + ":" + juce::String(s.port) + ")");
+        discoveredBox_.addItem(label, i + 1);
+        const juce::String key = s.senderIp + "|" + s.hostIp + "|" + juce::String(s.port) + "|" + s.name;
+        if (prevKey.isNotEmpty() && key == prevKey)
+            matchedId = i + 1;
     }
-    if (prevSel > 0 && prevSel <= discoveredBox_.getNumItems())
-        discoveredBox_.setSelectedId(prevSel, juce::dontSendNotification);
+    if (matchedId > 0)
+        discoveredBox_.setSelectedId(matchedId, juce::dontSendNotification);
 }
 
 void ${targetName}AudioProcessorEditor::timerCallback() {

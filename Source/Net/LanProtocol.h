@@ -68,7 +68,8 @@ struct DiscoveryBeacon {
     uint8_t  channels;       // 1, 2, or 4
     uint32_t sampleRate;     // Hz
     char     streamName[32]; // Null-terminated UTF-8 name
-    char     hostLabel[24];  // Sender machine name
+    char     hostLabel[20];  // Sender machine name
+    uint8_t  groupIp[4];     // Multicast destination IPv4 (0.0.0.0 = unicast sender IP)
 };
 #pragma pack(pop)
 

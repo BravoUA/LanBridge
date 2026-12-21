@@ -85,14 +85,27 @@ float LanBridgeAudioProcessor::getEstimatedLatencyMs() const {
 juce::String LanBridgeAudioProcessor::getLocalIpSummary() {
     juce::Array<juce::IPAddress> addrs;
     juce::IPAddress::findAllAddresses(addrs, false);
-    juce::StringArray lanIps;
+    juce::StringArray privateLanIps;
+    juce::StringArray otherIps;
     for (const auto& ip : addrs) {
         const auto s = ip.toString();
-        if (s != "127.0.0.1" && s.containsChar('.'))
-            lanIps.add(s);
+        const auto parts = juce::StringArray::fromTokens(s, ".", "");
+        if (parts.size() != 4) continue;
+        const int o0 = parts[0].getIntValue();
+        const int o1 = parts[1].getIntValue();
+        if (o0 == 0 || o0 == 127 || o0 >= 224) continue;
+        if (o0 == 169 && o1 == 254) continue; // skip APIPA/link-local
+        const bool isPrivate = (o0 == 192 && o1 == 168)
+                            || (o0 == 10)
+                            || (o0 == 172 && o1 >= 16 && o1 <= 31);
+        if (isPrivate)
+            privateLanIps.addIfNotAlreadyThere(s);
+        else
+            otherIps.addIfNotAlreadyThere(s);
     }
-    if (lanIps.isEmpty()) return "127.0.0.1";
-    return lanIps.joinIntoString(", ");
+    privateLanIps.addArray(otherIps);
+    if (privateLanIps.isEmpty()) return "127.0.0.1";
+    return privateLanIps.joinIntoString(", ");
 }
 
 lanbridge::TransportConfig LanBridgeAudioProcessor::buildTransportConfig() const {
