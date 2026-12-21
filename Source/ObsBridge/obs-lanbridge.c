@@ -200,22 +200,41 @@ static void lanb_rx_loop(struct lanbridge_source *ctx) {
     uint8_t buf[2048];
     float pcm_interleaved[4 * 1024];
     float pcm_planar[4 * 1024];
+    uint64_t last_log_ns = 0;
+    uint64_t ok_pkts = 0;
 
     while (ctx->active) {
         lanb_ssize_t n = recvfrom(ctx->sock, (char *)buf, (int)sizeof(buf), 0, NULL, NULL);
         if (n < (lanb_ssize_t)sizeof(lanb_header_t))
             continue;
 
+        uint64_t now_ns = os_gettime_ns();
+        bool can_log = (now_ns - last_log_ns) > 2000000000ULL;
+
         lanb_header_t hdr;
         memcpy(&hdr, buf, sizeof(hdr));
-        if (hdr.magic != LANB_MAGIC || hdr.version != LANB_VERSION
-            || hdr.channels == 0 || hdr.channels > 4
-            || hdr.payload_bytes > LANB_MAX_PAYLOAD)
+        if (hdr.magic != LANB_MAGIC) continue;
+
+        if (hdr.version != LANB_VERSION) {
+            if (can_log) {
+                blog(LOG_WARNING, "[obs-lanbridge] DROP: protocol version %u (expected %u). Update Reaper plugin!",
+                     (unsigned)hdr.version, (unsigned)LANB_VERSION);
+                last_log_ns = now_ns;
+            }
+            continue;
+        }
+        if (hdr.channels == 0 || hdr.channels > 4 || hdr.payload_bytes > LANB_MAX_PAYLOAD)
             continue;
 
         uint32_t expected_id = ctx->expected_stream_id;
-        if (expected_id != 0 && hdr.stream_id != expected_id)
+        if (expected_id != 0 && hdr.stream_id != expected_id) {
+            if (can_log) {
+                blog(LOG_INFO, "[obs-lanbridge] IGNORE: stream_id #%08X != filter #%08X (\"%s\")",
+                     (unsigned)hdr.stream_id, (unsigned)expected_id, ctx->stream_name);
+                last_log_ns = now_ns;
+            }
             continue;
+        }
 
         size_t payload_len = hdr.payload_bytes;
         if ((size_t)n < sizeof(lanb_header_t) + payload_len)
@@ -224,14 +243,25 @@ static void lanb_rx_loop(struct lanbridge_source *ctx) {
         uint8_t *payload = buf + sizeof(lanb_header_t);
         bool pkt_encrypted = (hdr.flags & LANB_FLAG_ENCRYPTED) != 0;
         bool local_enc = ctx->enc_enabled;
-        if (pkt_encrypted != local_enc)
+        if (pkt_encrypted != local_enc) {
+            if (can_log) {
+                blog(LOG_WARNING, "[obs-lanbridge] DROP: PSK mismatch (TX enc=%s, OBS enc=%s)",
+                     pkt_encrypted ? "ON" : "OFF", local_enc ? "ON" : "OFF");
+                last_log_ns = now_ns;
+            }
             continue;
+        }
 
         if (pkt_encrypted) {
             size_t plain_len = 0;
             if (!lanb_open_packet(payload, payload_len, hdr.sequence,
-                                  ctx->key0, ctx->key1, &plain_len))
+                                  ctx->key0, ctx->key1, &plain_len)) {
+                if (can_log) {
+                    blog(LOG_WARNING, "[obs-lanbridge] DROP: PSK key does not match TX key");
+                    last_log_ns = now_ns;
+                }
                 continue;
+            }
             payload_len = plain_len;
         }
 
@@ -262,10 +292,17 @@ static void lanb_rx_loop(struct lanbridge_source *ctx) {
         }
 #endif
 
-        if (hdr.codec == 0) {
-            /* PCM 24-bit Lossless */
+        if (hdr.codec == 0 || hdr.codec == 2) {
+            /* PCM 24-bit Lossless (codec 2 matches AudioCodec FLAC PCM24 fallback) */
             size_t need = (size_t)frames * hdr.channels * 3;
-            if (payload_len < need) continue;
+            if (payload_len < need) {
+                if (can_log) {
+                    blog(LOG_WARNING, "[obs-lanbridge] DROP: codec=%u payload %zu < need %zu (FLAC stream? switch TX to PCM 24-bit or Opus)",
+                         (unsigned)hdr.codec, payload_len, need);
+                    last_log_ns = now_ns;
+                }
+                continue;
+            }
             for (uint32_t f = 0; f < frames; f++) {
                 for (uint8_t ch = 0; ch < hdr.channels; ch++) {
                     size_t off = ((size_t)f * hdr.channels + ch) * 3;
@@ -327,6 +364,12 @@ static void lanb_rx_loop(struct lanbridge_source *ctx) {
         out.timestamp = os_gettime_ns();
 
         obs_source_output_audio(ctx->source, &out);
+        ++ok_pkts;
+        if (ok_pkts == 1) {
+            blog(LOG_INFO, "[obs-lanbridge] RX OK: first packet! codec=%u sr=%u ch=%u frames=%u id=#%08X",
+                 (unsigned)hdr.codec, (unsigned)hdr.sample_rate, (unsigned)hdr.channels,
+                 (unsigned)frames, (unsigned)hdr.stream_id);
+        }
     }
 }
 
@@ -400,7 +443,9 @@ static void lanb_start_worker(struct lanbridge_source *ctx) {
         memset(&mreq, 0, sizeof(mreq));
         if (inet_pton(AF_INET, ctx->multicast_ip, &mreq.imr_multiaddr) == 1) {
             mreq.imr_interface.s_addr = htonl(INADDR_ANY);
-            setsockopt(ctx->sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&mreq, sizeof(mreq));
+            if (setsockopt(ctx->sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&mreq, sizeof(mreq)) != 0) {
+                blog(LOG_WARNING, "[obs-lanbridge] IP_ADD_MEMBERSHIP failed for %s", ctx->multicast_ip);
+            }
         }
     }
 
