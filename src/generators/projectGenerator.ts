@@ -47,6 +47,7 @@ project(${targetName} VERSION ${config.version} LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "macOS universal binary")
 
 option(BUILD_OBS_PLUGIN "Build native OBS Studio audio source plugin" ${config.formats.obsSource ? 'ON' : 'OFF'})
@@ -93,6 +94,7 @@ if(ENABLE_FLAC)
     set(BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
     set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
     set(BUILD_DOCS OFF CACHE BOOL "" FORCE)
+    set(INSTALL_MANPAGES OFF CACHE BOOL "" FORCE)
     set(WITH_OGG OFF CACHE BOOL "" FORCE)
     FetchContent_Declare(
         flac
@@ -448,8 +450,7 @@ public:
         streamName.copyToUTF8(beacon.streamName, sizeof(beacon.streamName));
         juce::SystemStats::getComputerName().copyToUTF8(beacon.hostLabel, sizeof(beacon.hostLabel));
 
-        juce::DatagramSocket sock(false);
-        sock.setEnablePortReuse(true);
+        juce::DatagramSocket sock(true);
         sock.write("255.255.255.255", kDiscoveryPort, &beacon, sizeof(beacon));
     }
 
@@ -1586,7 +1587,7 @@ bool obs_module_load(void) {
 
   const enabledOsEntries: string[] = [];
   if (config.platforms.windows) {
-    enabledOsEntries.push(`          - os: windows-latest
+    enabledOsEntries.push(`          - os: windows-2022
             artifact: ${targetName}-Windows-x64
             generator: "Visual Studio 17 2022"
             extra_flags: "-A x64"`);
@@ -1644,6 +1645,7 @@ ${enabledOsEntries.join('\n')}
         run: |
           cmake -S . -B build -G "\${{ matrix.generator }}" \\
             -DCMAKE_BUILD_TYPE=Release \\
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \\
             -DBUILD_OBS_PLUGIN=${config.formats.obsSource ? 'ON' : 'OFF'} \\
             -DENABLE_DISCOVERY=${config.enableDiscovery ? 'ON' : 'OFF'} \\
             -DENABLE_ASRC=${config.enableDriftAsrc ? 'ON' : 'OFF'} \\

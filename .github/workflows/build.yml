@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
+          - os: windows-2022
             artifact: LanBridge-Windows-x64
             generator: "Visual Studio 17 2022"
             extra_flags: "-A x64"
@@ -49,6 +49,7 @@ jobs:
         run: |
           cmake -S . -B build -G "${{ matrix.generator }}" \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DBUILD_OBS_PLUGIN=ON \
             -DENABLE_DISCOVERY=ON \
             -DENABLE_ASRC=ON \

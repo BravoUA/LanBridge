@@ -32,8 +32,7 @@ public:
         streamName.copyToUTF8(beacon.streamName, sizeof(beacon.streamName));
         juce::SystemStats::getComputerName().copyToUTF8(beacon.hostLabel, sizeof(beacon.hostLabel));
 
-        juce::DatagramSocket sock(false);
-        sock.setEnablePortReuse(true);
+        juce::DatagramSocket sock(true);
         sock.write("255.255.255.255", kDiscoveryPort, &beacon, sizeof(beacon));
     }
 
