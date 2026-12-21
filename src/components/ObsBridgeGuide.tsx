@@ -212,19 +212,19 @@ export function ObsBridgeGuide({ config, metrics }: ObsBridgeGuideProps) {
           {method === 'native_plugin' ? (
             <div className="space-y-3 text-sm text-[#9aa3b2] leading-relaxed">
               {os === 'windows' && (
-                <p className="text-xs text-[#f8dfb0] bg-[#e5a93b]/10 border border-[#e5a93b]/35 rounded-lg p-3">
-                  На Windows стандартна збірка GitHub Actions створює <strong className="text-[#e6e9ef]">{safeName}.vst3</strong>,{' '}
-                  <strong className="text-[#e6e9ef]">{safeName}.clap</strong> і <strong className="text-[#e6e9ef]">{safeName}.exe</strong> (Standalone).
-                  Щоб одразу передати звук у OBS без компіляції <code className="font-mono">libobs</code>, перейдіть на вкладку{' '}
-                  <strong className="text-[#e6e9ef]">«Віртуальний мікрофон / Line-In»</strong> (Standalone RX + VB-CABLE).
+                <p className="text-xs text-[#22c55e] bg-[#22c55e]/10 border border-[#22c55e]/35 rounded-lg p-3">
+                  Окремий плагін OBS Studio винесено у папку <code className="font-mono text-[#e6e9ef]">obs-lanbridge/</code> зі своїм workflow{' '}
+                  <strong className="text-[#e6e9ef]">Build OBS Plugin (obs-lanbridge)</strong> на GitHub Actions.
+                  Завантажте артефакт <strong className="text-[#e6e9ef]">obs-lanbridge-Windows-x64</strong>, розпакуйте й запустіть{' '}
+                  <code className="font-mono text-[#e6e9ef]">.\install-windows.ps1</code> у PowerShell (від адміністратора) — папка створиться автоматично.
                 </p>
               )}
               <p>
-                У репозиторії є файл{' '}
+                Вихідний код окремого проєкту лежить у{' '}
                 <code className="font-mono text-xs text-[#e6e9ef]">
-                  Source/ObsBridge/obs-lanbridge.c
+                  obs-lanbridge/src/obs-lanbridge.c
                 </code>
-                . Папку плагінів OBS потрібно створити вручну, якщо вона ще не існує:
+                . Для ручного встановлення скопіюйте плагін у папку OBS:
               </p>
               <CopyCommandBlock
                 title={
@@ -237,19 +237,13 @@ export function ObsBridgeGuide({ config, metrics }: ObsBridgeGuideProps) {
               <CopyCommandBlock title="Куди копіювати плагін для Reaper" command={reaperPluginPath} />
               <p className="text-xs text-[#9aa3b2]">
                 Після перезапуску OBS натисніть «+» у панелі Sources → оберіть{' '}
-                <strong className="text-[#e6e9ef]">{config.pluginName} Audio Input</strong>, вкажіть
+                <strong className="text-[#e6e9ef]">LanBridge Audio Input</strong>, вкажіть
                 IP <code className="font-mono text-[#e6e9ef]">{config.targetHost}</code>, порт{' '}
-                <code className="font-mono text-[#e6e9ef]">{config.port}</code> та за потреби{' '}
+                <code className="font-mono text-[#e6e9ef]">{config.port}</code>, за потреби{' '}
                 <strong className="text-[#e6e9ef]">Stream Name Filter</strong>{' '}
                 (наприклад, <code className="font-mono text-[#e6e9ef]">{config.streamName || 'Reaper Master'}</code>;
-                пусто або <code className="font-mono text-[#e6e9ef]">*</code> — приймати будь-який потік).
-                {config.enableEncryption && (
-                  <>
-                    {' '}
-                    Також введіть ваш ключ шифрування у полі{' '}
-                    <strong className="text-[#e6e9ef]">Optional Encryption Key (PSK)</strong>.
-                  </>
-                )}
+                пусто або <code className="font-mono text-[#e6e9ef]">*</code> — приймати будь-який потік)
+                та однаковий <strong className="text-[#e6e9ef]">PSK</strong> (будь-яка довжина; якщо ввімкнено на TX).
               </p>
             </div>
           ) : (

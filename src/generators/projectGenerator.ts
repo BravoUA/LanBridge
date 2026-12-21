@@ -369,7 +369,7 @@ public:
         }
         k0_ = h1;
         k1_ = h2;
-        enabled_ = (key != nullptr && std::strlen(key) >= 8);
+        enabled_ = (key != nullptr && key[0] != '\\0');
     }
 
     bool isEnabled() const noexcept { return enabled_; }
@@ -848,6 +848,8 @@ public:
     uint64_t getOverruns() const noexcept { return overruns_.load(std::memory_order_relaxed); }
     uint64_t getDroppedPackets() const noexcept { return droppedPackets_.load(std::memory_order_relaxed); }
     uint64_t getIgnoredPackets() const noexcept { return ignoredPackets_.load(std::memory_order_relaxed); }
+    uint64_t getAuthFailedPackets() const noexcept { return authFailedPackets_.load(std::memory_order_relaxed); }
+    bool isEncryptionEnabled() const noexcept { return encryptionEnabled_.load(std::memory_order_relaxed); }
     uint32_t getActiveStreamId() const noexcept { return streamId_.load(std::memory_order_relaxed); }
     int getFifoReadySamples() const noexcept { return fifo_.getNumReady(); }
     int getFifoCapacitySamples() const noexcept { return kRingCapacitySamples; }
@@ -892,7 +894,9 @@ private:
     std::atomic<uint64_t> bytesTransferred_ { 0 };
     std::atomic<uint64_t> overruns_ { 0 };
     std::atomic<uint64_t> droppedPackets_ { 0 };
+    std::atomic<bool> encryptionEnabled_ { false };
     std::atomic<uint64_t> ignoredPackets_ { 0 };
+    std::atomic<uint64_t> authFailedPackets_ { 0 };
 };
 
 } // namespace lanbridge
@@ -944,7 +948,9 @@ void UdpAudioTransport::startSender(const TransportConfig& cfg) {
     isSenderAtomic_.store(true, std::memory_order_relaxed);
 
     codec_.configure(cfg.codec);
-    cipher_.setPassphrase(cfg.psk.isNotEmpty() ? cfg.psk.toRawUTF8() : nullptr);
+    const auto trimmedPsk = cfg.psk.trim();
+    cipher_.setPassphrase(trimmedPsk.isNotEmpty() ? trimmedPsk.toRawUTF8() : nullptr);
+    encryptionEnabled_.store(cipher_.isEnabled(), std::memory_order_relaxed);
 
     fifo_.reset();
     sequence_ = 0;
@@ -955,6 +961,7 @@ void UdpAudioTransport::startSender(const TransportConfig& cfg) {
     overruns_.store(0, std::memory_order_relaxed);
     droppedPackets_.store(0, std::memory_order_relaxed);
     ignoredPackets_.store(0, std::memory_order_relaxed);
+    authFailedPackets_.store(0, std::memory_order_relaxed);
 
     socket_ = std::make_unique<juce::DatagramSocket>(false);
     socket_->setEnablePortReuse(true);
@@ -999,7 +1006,9 @@ void UdpAudioTransport::startReceiver(const TransportConfig& cfg) {
     isSenderAtomic_.store(false, std::memory_order_relaxed);
 
     codec_.configure(cfg.codec);
-    cipher_.setPassphrase(cfg.psk.isNotEmpty() ? cfg.psk.toRawUTF8() : nullptr);
+    const auto trimmedPsk = cfg.psk.trim();
+    cipher_.setPassphrase(trimmedPsk.isNotEmpty() ? trimmedPsk.toRawUTF8() : nullptr);
+    encryptionEnabled_.store(cipher_.isEnabled(), std::memory_order_relaxed);
     drift_.prepare((std::max)(1, static_cast<int>(cfg.codec.channels)),
                    framesPerPacket_ * (std::max)(1, jitterPackets_));
 
@@ -1010,6 +1019,7 @@ void UdpAudioTransport::startReceiver(const TransportConfig& cfg) {
     overruns_.store(0, std::memory_order_relaxed);
     droppedPackets_.store(0, std::memory_order_relaxed);
     ignoredPackets_.store(0, std::memory_order_relaxed);
+    authFailedPackets_.store(0, std::memory_order_relaxed);
 
     socket_ = std::make_unique<juce::DatagramSocket>(false);
     socket_->setEnablePortReuse(true);
@@ -1171,8 +1181,14 @@ void UdpAudioTransport::run() {
             lastRxSequence_ = hdr.sequence;
 
             size_t payloadLen = hdr.payloadBytes;
-            if ((hdr.flags & static_cast<uint8_t>(PacketFlags::Encrypted)) != 0) {
+            const bool pktEncrypted = (hdr.flags & static_cast<uint8_t>(PacketFlags::Encrypted)) != 0;
+            if (pktEncrypted != cipher_.isEnabled()) {
+                authFailedPackets_.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            if (pktEncrypted) {
                 if (!cipher_.open(packet.data() + sizeof(FrameHeader), hdr.payloadBytes, hdr.sequence, payloadLen)) {
+                    authFailedPackets_.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
             }
@@ -1413,7 +1429,7 @@ void ${targetName}AudioProcessor::applyNetworkSettings(const juce::String& host,
         targetPort_ = juce::jlimit(1024, 65535, port);
         const auto trimmedName = streamName.trim();
         streamName_ = isTx ? (trimmedName.isNotEmpty() ? trimmedName : "Reaper Master") : trimmedName;
-        pskKey_ = psk;
+        pskKey_ = psk.trim();
         apvts.state.setProperty("targetHost", targetHost_, nullptr);
         apvts.state.setProperty("targetPort", targetPort_, nullptr);
         apvts.state.setProperty("streamName", streamName_, nullptr);
@@ -1693,7 +1709,7 @@ ${targetName}AudioProcessorEditor::${targetName}AudioProcessorEditor(${targetNam
     nameEditor_.setText(processor_.getStreamName(), false);
     addAndMakeVisible(nameEditor_);
 
-    styleDarkEditor(pskEditor_, "Optional PSK (8+ chars)");
+    styleDarkEditor(pskEditor_, "Optional PSK (any length)");
     pskEditor_.setPasswordCharacter(0x2022);
     pskEditor_.setText(processor_.getPskKey(), false);
     addAndMakeVisible(pskEditor_);
@@ -1850,8 +1866,9 @@ void ${targetName}AudioProcessorEditor::applyNetworkFromUi() {
     const juce::String idTag = sid == 0
         ? "ANY *"
         : "#" + juce::String::toHexString(static_cast<juce::int64>(sid)).paddedLeft('0', 8).toUpperCase();
+    const juce::String encTag = processor_.transport.isEncryptionEnabled() ? " ENC" : " OPEN";
     feedbackText_ = "Applied: " + processor_.transport.getActiveHost() + ":"
-        + juce::String(processor_.transport.getActivePort()) + " [" + idTag + "]";
+        + juce::String(processor_.transport.getActivePort()) + " [" + idTag + encTag + "]";
     feedbackTimer_ = 90;
     repaint();
 }
@@ -1939,8 +1956,9 @@ void ${targetName}AudioProcessorEditor::paint(juce::Graphics& g) {
             + juce::String::toHexString(static_cast<juce::int64>(activeId)).paddedLeft('0', 8).toUpperCase();
     g.setColour(running ? (isTx ? kAccent : kGreen) : kRed);
     g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
+    const juce::String encBadge = processor_.transport.isEncryptionEnabled() ? " ENC" : " OPEN";
     const juce::String statusText = running
-        ? (isTx ? "TX [" : "RX [") + idBadge + (isTx ? "] -> " : "] <- ")
+        ? (isTx ? "TX [" : "RX [") + idBadge + encBadge + (isTx ? "] -> " : "] <- ")
             + processor_.transport.getActiveHost() + ":" + juce::String(processor_.transport.getActivePort())
         : "STOPPED";
     g.drawText(statusText, 20, 33, 392, 16, juce::Justification::left);
@@ -2054,13 +2072,13 @@ void ${targetName}AudioProcessorEditor::paint(juce::Graphics& g) {
          / static_cast<float>(processor_.transport.getFifoCapacitySamples())) * 100.0f);
     const juce::String telemetry =
         "Pkts: " + juce::String(processor_.transport.getPacketsTransferred())
-        + "  |  " + juce::String(liveKbps_, 0) + " kbps"
-        + "  |  Lost: " + juce::String(processor_.transport.getDroppedPackets())
-        + "  |  Ignored: " + juce::String(processor_.transport.getIgnoredPackets())
-        + "  |  Ovr: " + juce::String(processor_.transport.getOverruns())
-        + "  |  FIFO: " + juce::String(fifoPct) + "%"
-        + "  |  Lat: " + juce::String(processor_.getEstimatedLatencyMs(), 2) + " ms"
-        + "  |  " + juce::String(processor_.getCurrentSampleRate() / 1000.0, 1) + " kHz";
+        + " | " + juce::String(liveKbps_, 0) + " kbps"
+        + " | Lost: " + juce::String(processor_.transport.getDroppedPackets())
+        + " | Ign: " + juce::String(processor_.transport.getIgnoredPackets())
+        + " | KeyErr: " + juce::String(processor_.transport.getAuthFailedPackets())
+        + " | FIFO: " + juce::String(fifoPct) + "%"
+        + " | " + juce::String(processor_.getEstimatedLatencyMs(), 1) + " ms"
+        + " | " + juce::String(processor_.getCurrentSampleRate() / 1000.0, 1) + " kHz";
 
     g.setColour(kTextMuted);
     g.setFont(juce::FontOptions(11.0f));
@@ -2097,305 +2115,12 @@ void ${targetName}AudioProcessorEditor::resized() {
 }
 `;
 
-  const obsPluginC = `/*
- * obs-lanbridge.c — Native OBS Studio low-latency LAN audio input source.
- * Supports PCM24, PCM16, optional libopus (with FEC/PLC), libFLAC,
- * automatic LAN beacon discovery, and optional PSK authentication.
- */
-#include <obs-module.h>
-#include <util/platform.h>
-#include <util/threading.h>
-#include <stdint.h>
-#include <string.h>
-
-#if defined(LANBRIDGE_HAS_OPUS)
-  #include <opus.h>
-#endif
-
-#if defined(LANBRIDGE_HAS_FLAC)
-  #include <FLAC/stream_decoder.h>
-#endif
-
-#ifdef _WIN32
-  #include <winsock2.h>
-  #include <ws2tcpip.h>
-  typedef int socklen_t;
-#else
-  #include <sys/socket.h>
-  #include <netinet/in.h>
-  #include <arpa/inet.h>
-  #include <unistd.h>
-  #define closesocket close
-#endif
-
-OBS_DECLARE_MODULE()
-OBS_MODULE_USE_DEFAULT_LOCALE("obs-lanbridge", "en-US")
-
-#define LANB_MAGIC 0x424E414Cu
-#define LBCN_MAGIC 0x4E43424Cu
-#define LANB_VERSION 3
-#define LANB_FLAG_ENCRYPTED 0x10
-
-#pragma pack(push, 1)
-typedef struct lanb_header {
-    uint32_t magic;
-    uint8_t  version;
-    uint8_t  codec;
-    uint8_t  channels;
-    uint8_t  flags;
-    uint32_t stream_id;
-    uint32_t sequence;
-    uint32_t timestamp;
-    uint32_t sample_rate;
-    uint16_t num_frames;
-    uint16_t payload_bytes;
-} lanb_header_t;
-
-typedef struct lanb_beacon {
-    uint32_t magic;
-    uint16_t stream_port;
-    uint8_t  codec;
-    uint8_t  channels;
-    uint32_t sample_rate;
-    char     stream_name[32];
-    char     host_label[24];
-} lanb_beacon_t;
-#pragma pack(pop)
-
-struct lanbridge_source {
-    obs_source_t *source;
-    pthread_t thread;
-    volatile bool active;
-    volatile uint32_t expected_stream_id;
-    int sock;
-    uint16_t port;
-    uint32_t last_seq;
-    char multicast_ip[64];
-    char stream_name[64];
-    char psk[64];
-#if defined(LANBRIDGE_HAS_OPUS)
-    OpusDecoder *opus_dec;
-    uint32_t opus_rate;
-    uint8_t opus_ch;
-#endif
-};
-
-/* Case-insensitive FNV-1a 32-bit hash matching lanbridge::hashStreamName.
- * Returns 0 for empty string or "*" (wildcard: accept any stream). */
-static uint32_t lanb_hash_stream_name(const char *name) {
-    if (!name) return 0;
-    while (*name == ' ' || *name == '\\t') ++name;
-    if (*name == '\\0' || (name[0] == '*' && (name[1] == '\\0' || name[1] == ' ')))
-        return 0;
-
-    uint32_t hash = 2166136261u;
-    for (const unsigned char *p = (const unsigned char *)name; *p != 0; ++p) {
-        unsigned char c = *p;
-        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);
-        hash ^= (uint32_t)c;
-        hash *= 16777619u;
-    }
-    return hash == 0 ? 1u : hash;
-}
-
-static void lanb_xor_decrypt(uint8_t *data, size_t len, uint32_t seq, const char *psk) {
-    uint64_t state = 0x9e3779b97f4a7c15ULL ^ (uint64_t)seq;
-    for (const char *p = psk; *p; ++p)
-        state = (state ^ (uint8_t)(*p)) * 0x94d049bb133111ebULL;
-    for (size_t i = 0; i < len; ++i) {
-        state = (state ^ (state >> 30)) * 0xbf58476d1ce4e5b9ULL;
-        data[i] ^= (uint8_t)(state & 0xFF);
-    }
-}
-
-static void *lanbridge_rx_thread(void *data) {
-    struct lanbridge_source *ctx = data;
-    uint8_t buf[2048];
-    float pcm_interleaved[4 * 1024];
-    float pcm_planar[4 * 1024];
-
-    while (ctx->active) {
-        ssize_t n = recvfrom(ctx->sock, (char *)buf, sizeof(buf), 0, NULL, NULL);
-        if (n < (ssize_t)sizeof(lanb_header_t))
-            continue;
-
-        const lanb_header_t *hdr = (const lanb_header_t *)buf;
-        if (hdr->magic != LANB_MAGIC || hdr->version != LANB_VERSION
-            || hdr->channels == 0 || hdr->channels > 4)
-            continue;
-
-        uint32_t expected_id = ctx->expected_stream_id;
-        if (expected_id != 0 && hdr->stream_id != expected_id)
-            continue;
-
-        uint8_t *payload = buf + sizeof(lanb_header_t);
-        size_t payload_len = hdr->payload_bytes;
-        if ((size_t)n < sizeof(lanb_header_t) + payload_len)
-            continue;
-
-        uint32_t frames = hdr->num_frames;
-        if (frames > 1024) frames = 1024;
-
-        /* Optional PSK decryption (skip 16-byte auth tag) */
-        if ((hdr->flags & LANB_FLAG_ENCRYPTED) && ctx->psk[0] != '\\0' && payload_len > 16) {
-            payload_len -= 16;
-            lanb_xor_decrypt(payload, payload_len, hdr->sequence, ctx->psk);
-        }
-
-        if (hdr->codec == 0) {
-            /* PCM 24-bit Lossless */
-            for (uint32_t f = 0; f < frames; f++) {
-                for (uint8_t ch = 0; ch < hdr->channels; ch++) {
-                    size_t off = (f * hdr->channels + ch) * 3;
-                    int32_t v = payload[off] | (payload[off + 1] << 8) | (payload[off + 2] << 16);
-                    if (v & 0x800000) v |= ~0xFFFFFF;
-                    pcm_planar[ch * frames + f] = (float)v / 8388608.0f;
-                }
-            }
-        } else if (hdr->codec == 1) {
-            /* PCM 16-bit Lossless */
-            const int16_t *s16 = (const int16_t *)payload;
-            for (uint32_t f = 0; f < frames; f++) {
-                for (uint8_t ch = 0; ch < hdr->channels; ch++) {
-                    pcm_planar[ch * frames + f] = (float)s16[f * hdr->channels + ch] / 32768.0f;
-                }
-            }
-#if defined(LANBRIDGE_HAS_OPUS)
-        } else if (hdr->codec == 3) {
-            /* Opus Low-Delay + PLC on missing packets */
-            if (!ctx->opus_dec || ctx->opus_rate != hdr->sample_rate || ctx->opus_ch != hdr->channels) {
-                if (ctx->opus_dec) opus_decoder_destroy(ctx->opus_dec);
-                int err = OPUS_OK;
-                ctx->opus_dec = opus_decoder_create((opus_int32)hdr->sample_rate, hdr->channels, &err);
-                ctx->opus_rate = hdr->sample_rate;
-                ctx->opus_ch = hdr->channels;
-            }
-            if (ctx->opus_dec) {
-                int decoded = opus_decode_float(ctx->opus_dec, payload, (opus_int32)payload_len,
-                                                pcm_interleaved, (int)frames, 0);
-                if (decoded <= 0) continue;
-                frames = (uint32_t)decoded;
-                for (uint32_t f = 0; f < frames; f++) {
-                    for (uint8_t ch = 0; ch < hdr->channels; ch++) {
-                        pcm_planar[ch * frames + f] = pcm_interleaved[f * hdr->channels + ch];
-                    }
-                }
-            } else {
-                continue;
-            }
-#endif
-        } else {
-            continue;
-        }
-
-        ctx->last_seq = hdr->sequence;
-
-        struct obs_source_audio out = {0};
-        for (uint8_t ch = 0; ch < hdr->channels; ch++) {
-            out.data[ch] = (const uint8_t *)(pcm_planar + ch * frames);
-        }
-        out.frames = frames;
-        out.samples_per_sec = hdr->sample_rate;
-        out.speakers = (hdr->channels == 1) ? SPEAKERS_MONO : SPEAKERS_STEREO;
-        out.format = AUDIO_FORMAT_FLOAT_PLANAR;
-        out.timestamp = os_gettime_ns();
-
-        obs_source_output_audio(ctx->source, &out);
-    }
-    return NULL;
-}
-
-static const char *lanb_get_name(void *unused) {
-    UNUSED_PARAMETER(unused);
-    return "${config.pluginName} Audio Input";
-}
-
-static obs_properties_t *lanb_properties(void *unused) {
-    UNUSED_PARAMETER(unused);
-    obs_properties_t *props = obs_properties_create();
-    obs_properties_add_text(props, "host", "Multicast / Sender IP", OBS_TEXT_DEFAULT);
-    obs_properties_add_int(props, "port", "UDP Port", 1024, 65535, 1);
-    obs_properties_add_text(props, "stream_name", "Stream Name Filter (empty or * = any)", OBS_TEXT_DEFAULT);
-    obs_properties_add_text(props, "psk", "Optional Encryption Key (PSK)", OBS_TEXT_PASSWORD);
-    return props;
-}
-
-static void lanb_defaults(obs_data_t *settings) {
-    obs_data_set_default_string(settings, "host", "${config.targetHost}");
-    obs_data_set_default_int(settings, "port", ${config.port});
-    obs_data_set_default_string(settings, "stream_name", "");
-    obs_data_set_default_string(settings, "psk", "");
-}
-
-static void lanb_update(void *data, obs_data_t *settings) {
-    struct lanbridge_source *ctx = data;
-    snprintf(ctx->stream_name, sizeof(ctx->stream_name), "%s",
-             obs_data_get_string(settings, "stream_name"));
-    ctx->expected_stream_id = lanb_hash_stream_name(ctx->stream_name);
-    snprintf(ctx->psk, sizeof(ctx->psk), "%s",
-             obs_data_get_string(settings, "psk"));
-}
-
-static void *lanb_create(obs_data_t *settings, obs_source_t *source) {
-    struct lanbridge_source *ctx = bzalloc(sizeof(*ctx));
-    ctx->source = source;
-    ctx->port = (uint16_t)obs_data_get_int(settings, "port");
-    snprintf(ctx->multicast_ip, sizeof(ctx->multicast_ip), "%s",
-             obs_data_get_string(settings, "host"));
-    snprintf(ctx->stream_name, sizeof(ctx->stream_name), "%s",
-             obs_data_get_string(settings, "stream_name"));
-    ctx->expected_stream_id = lanb_hash_stream_name(ctx->stream_name);
-    snprintf(ctx->psk, sizeof(ctx->psk), "%s",
-             obs_data_get_string(settings, "psk"));
-
-    ctx->sock = (int)socket(AF_INET, SOCK_DGRAM, 0);
-    int reuse = 1;
-    setsockopt(ctx->sock, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof(reuse));
-
-    struct sockaddr_in addr = {0};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(ctx->port);
-    bind(ctx->sock, (struct sockaddr *)&addr, sizeof(addr));
-
-    struct ip_mreq mreq = {0};
-    mreq.imr_multiaddr.s_addr = inet_addr(ctx->multicast_ip);
-    mreq.imr_interface.s_addr = htonl(INADDR_ANY);
-    setsockopt(ctx->sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&mreq, sizeof(mreq));
-
-    ctx->active = true;
-    pthread_create(&ctx->thread, NULL, lanbridge_rx_thread, ctx);
-    return ctx;
-}
-
-static void lanb_destroy(void *data) {
-    struct lanbridge_source *ctx = data;
-    ctx->active = false;
-    closesocket(ctx->sock);
-    pthread_join(ctx->thread, NULL);
-#if defined(LANBRIDGE_HAS_OPUS)
-    if (ctx->opus_dec) opus_decoder_destroy(ctx->opus_dec);
-#endif
-    bfree(ctx);
-}
-
-static struct obs_source_info lanbridge_source_info = {
-    .id = "lanbridge_audio_input",
-    .type = OBS_SOURCE_TYPE_INPUT,
-    .output_flags = OBS_SOURCE_AUDIO,
-    .get_name = lanb_get_name,
-    .create = lanb_create,
-    .destroy = lanb_destroy,
-    .update = lanb_update,
-    .get_properties = lanb_properties,
-    .get_defaults = lanb_defaults,
-};
-
-bool obs_module_load(void) {
-    obs_register_source(&lanbridge_source_info);
-    return true;
-}
-`;
+  const obsPluginC = "/*\n * obs-lanbridge.c — Standalone native OBS Studio low-latency LAN audio input source.\n * Protocol v3 (28-byte header): supports Stream Name (FNV-1a ID) filtering,\n * exact PacketCipher PSK decryption & tag verification, PCM24, PCM16, optional\n * Opus low-delay + PLC, multicast & unicast UDP, and live host/port/filter updates.\n */\n#include <obs-module.h>\n#include <util/platform.h>\n#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\n#if defined(LANBRIDGE_HAS_OPUS)\n  #include <opus.h>\n#endif\n\n#ifdef _WIN32\n  #ifndef WIN32_LEAN_AND_MEAN\n    #define WIN32_LEAN_AND_MEAN\n  #endif\n  #include <winsock2.h>\n  #include <ws2tcpip.h>\n  #include <windows.h>\n  typedef int lanb_socklen_t;\n  typedef int lanb_ssize_t;\n  typedef SOCKET lanb_socket_t;\n  #define LANB_INVALID_SOCK INVALID_SOCKET\n  #define lanb_close_sock closesocket\n#else\n  #include <sys/socket.h>\n  #include <sys/time.h>\n  #include <netinet/in.h>\n  #include <arpa/inet.h>\n  #include <pthread.h>\n  #include <unistd.h>\n  typedef socklen_t lanb_socklen_t;\n  typedef ssize_t lanb_ssize_t;\n  typedef int lanb_socket_t;\n  #define LANB_INVALID_SOCK (-1)\n  #define lanb_close_sock close\n#endif\n\nOBS_DECLARE_MODULE()\nOBS_MODULE_USE_DEFAULT_LOCALE(\"obs-lanbridge\", \"en-US\")\n\nconst char *obs_module_description(void) {\n    return \"LanBridge low-latency LAN audio receiver (PCM24 / PCM16 / Opus, Stream Name filter, PSK).\";\n}\n\n#define LANB_MAGIC          0x424E414Cu\n#define LANB_VERSION        3\n#define LANB_FLAG_ENCRYPTED 0x10\n#define LANB_TAG_BYTES      16\n#define LANB_MAX_PAYLOAD    1460\n\n#pragma pack(push, 1)\ntypedef struct lanb_header {\n    uint32_t magic;\n    uint8_t  version;\n    uint8_t  codec;\n    uint8_t  channels;\n    uint8_t  flags;\n    uint32_t stream_id;\n    uint32_t sequence;\n    uint32_t timestamp;\n    uint32_t sample_rate;\n    uint16_t num_frames;\n    uint16_t payload_bytes;\n} lanb_header_t;\n#pragma pack(pop)\n\nstruct lanbridge_source {\n    obs_source_t *source;\n#ifdef _WIN32\n    HANDLE thread;\n    bool wsa_started;\n#else\n    pthread_t thread;\n#endif\n    bool thread_started;\n    volatile bool active;\n    volatile uint32_t expected_stream_id;\n    volatile bool enc_enabled;\n    volatile uint64_t key0;\n    volatile uint64_t key1;\n    lanb_socket_t sock;\n    uint16_t port;\n    uint32_t last_seq;\n    bool has_last_seq;\n    char multicast_ip[64];\n    char stream_name[64];\n    char psk[128];\n#if defined(LANBRIDGE_HAS_OPUS)\n    OpusDecoder *opus_dec;\n    uint32_t opus_rate;\n    uint8_t opus_ch;\n#endif\n};\n\nstatic void lanb_copy_trimmed(char *dst, size_t dst_size, const char *src) {\n    if (!dst || dst_size == 0) return;\n    dst[0] = '\\0';\n    if (!src) return;\n    while (*src == ' ' || *src == '\\t' || *src == '\\r' || *src == '\\n') ++src;\n    size_t len = strlen(src);\n    while (len > 0 && (src[len - 1] == ' ' || src[len - 1] == '\\t'\n                       || src[len - 1] == '\\r' || src[len - 1] == '\\n')) {\n        --len;\n    }\n    if (len >= dst_size) len = dst_size - 1;\n    memcpy(dst, src, len);\n    dst[len] = '\\0';\n}\n\n/* Case-insensitive FNV-1a 32-bit hash matching lanbridge::hashStreamName.\n * Returns 0 for empty string or \"*\" (wildcard: accept any stream). */\nstatic uint32_t lanb_hash_stream_name(const char *name) {\n    if (!name) return 0;\n    while (*name == ' ' || *name == '\\t') ++name;\n    if (*name == '\\0' || (name[0] == '*' && (name[1] == '\\0' || name[1] == ' ')))\n        return 0;\n\n    uint32_t hash = 2166136261u;\n    for (const unsigned char *p = (const unsigned char *)name; *p != 0; ++p) {\n        unsigned char c = *p;\n        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);\n        hash ^= (uint32_t)c;\n        hash *= 16777619u;\n    }\n    return hash == 0 ? 1u : hash;\n}\n\nstatic bool lanb_is_multicast_ip(const char *ip) {\n    if (!ip) return false;\n    int first = atoi(ip);\n    return first >= 224 && first <= 239;\n}\n\n/* Exact match of lanbridge::PacketCipher (splitmix64 stream + 16-byte tag) */\nstatic uint64_t lanb_splitmix64(uint64_t *x) {\n    uint64_t z = (*x += 0x9e3779b97f4a7c15ULL);\n    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;\n    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;\n    return z ^ (z >> 31);\n}\n\nstatic void lanb_derive_keys(const char *psk, uint64_t *k0, uint64_t *k1, bool *enabled) {\n    uint64_t h1 = 0x9e3779b97f4a7c15ULL;\n    uint64_t h2 = 0xbf58476d1ce4e5b9ULL;\n    if (psk && psk[0] != '\\0') {\n        for (const unsigned char *p = (const unsigned char *)psk; *p != 0; ++p) {\n            h1 = (h1 ^ (uint64_t)(*p)) * 0x94d049bb133111ebULL;\n            h2 = (h2 ^ (uint64_t)(*p + 0x37)) * 0xd6e8feb86659fd93ULL;\n        }\n        *enabled = true;\n    } else {\n        *enabled = false;\n    }\n    *k0 = h1;\n    *k1 = h2;\n}\n\nstatic void lanb_xor_stream(uint8_t *data, size_t len, uint32_t seq, uint64_t k0) {\n    uint64_t state = k0 ^ ((uint64_t)seq * 0x9e3779b97f4a7c15ULL);\n    for (size_t i = 0; i < len; ) {\n        uint64_t ks = lanb_splitmix64(&state);\n        for (int b = 0; b < 8 && i < len; ++b, ++i) {\n            data[i] ^= (uint8_t)((ks >> (b * 8)) & 0xFF);\n        }\n    }\n}\n\nstatic uint64_t lanb_compute_tag(const uint8_t *data, size_t len, uint32_t seq, uint64_t seed) {\n    uint64_t acc = seed ^ (uint64_t)seq;\n    for (size_t i = 0; i < len; ++i) {\n        acc = (acc ^ (uint64_t)data[i]) * 0x100000001b3ULL;\n    }\n    return lanb_splitmix64(&acc);\n}\n\nstatic bool lanb_open_packet(uint8_t *payload, size_t sealed_len, uint32_t seq,\n                             uint64_t k0, uint64_t k1, size_t *out_len) {\n    if (sealed_len < LANB_TAG_BYTES) return false;\n    size_t body_len = sealed_len - LANB_TAG_BYTES;\n    uint64_t t0 = lanb_compute_tag(payload, body_len, seq, k0);\n    uint64_t t1 = lanb_compute_tag(payload, body_len, seq ^ 0xA5A5A5A5u, k1);\n    uint64_t rx0 = 0, rx1 = 0;\n    memcpy(&rx0, payload + body_len, 8);\n    memcpy(&rx1, payload + body_len + 8, 8);\n    if (((t0 ^ rx0) | (t1 ^ rx1)) != 0) return false;\n    lanb_xor_stream(payload, body_len, seq, k0);\n    *out_len = body_len;\n    return true;\n}\n\nstatic void lanb_rx_loop(struct lanbridge_source *ctx) {\n    uint8_t buf[2048];\n    float pcm_interleaved[4 * 1024];\n    float pcm_planar[4 * 1024];\n\n    while (ctx->active) {\n        lanb_ssize_t n = recvfrom(ctx->sock, (char *)buf, (int)sizeof(buf), 0, NULL, NULL);\n        if (n < (lanb_ssize_t)sizeof(lanb_header_t))\n            continue;\n\n        lanb_header_t hdr;\n        memcpy(&hdr, buf, sizeof(hdr));\n        if (hdr.magic != LANB_MAGIC || hdr.version != LANB_VERSION\n            || hdr.channels == 0 || hdr.channels > 4\n            || hdr.payload_bytes > LANB_MAX_PAYLOAD)\n            continue;\n\n        uint32_t expected_id = ctx->expected_stream_id;\n        if (expected_id != 0 && hdr.stream_id != expected_id)\n            continue;\n\n        size_t payload_len = hdr.payload_bytes;\n        if ((size_t)n < sizeof(lanb_header_t) + payload_len)\n            continue;\n\n        uint8_t *payload = buf + sizeof(lanb_header_t);\n        bool pkt_encrypted = (hdr.flags & LANB_FLAG_ENCRYPTED) != 0;\n        bool local_enc = ctx->enc_enabled;\n        if (pkt_encrypted != local_enc)\n            continue;\n\n        if (pkt_encrypted) {\n            size_t plain_len = 0;\n            if (!lanb_open_packet(payload, payload_len, hdr.sequence,\n                                  ctx->key0, ctx->key1, &plain_len))\n                continue;\n            payload_len = plain_len;\n        }\n\n        uint32_t frames = hdr.num_frames;\n        if (frames == 0 || frames > 1024) continue;\n\n#if defined(LANBRIDGE_HAS_OPUS)\n        if (hdr.codec == 3 && ctx->has_last_seq && hdr.sequence > ctx->last_seq + 1\n            && ctx->opus_dec && ctx->opus_rate == hdr.sample_rate && ctx->opus_ch == hdr.channels) {\n            int plc = opus_decode_float(ctx->opus_dec, NULL, 0, pcm_interleaved, (int)frames, 1);\n            if (plc > 0) {\n                for (int f = 0; f < plc; f++) {\n                    for (uint8_t ch = 0; ch < hdr.channels; ch++) {\n                        pcm_planar[ch * plc + f] = pcm_interleaved[f * hdr.channels + ch];\n                    }\n                }\n                struct obs_source_audio plc_out = {0};\n                for (uint8_t ch = 0; ch < hdr.channels; ch++)\n                    plc_out.data[ch] = (const uint8_t *)(pcm_planar + ch * plc);\n                plc_out.frames = (uint32_t)plc;\n                plc_out.samples_per_sec = hdr.sample_rate;\n                plc_out.speakers = (hdr.channels == 1) ? SPEAKERS_MONO\n                                 : (hdr.channels == 4 ? SPEAKERS_4POINT0 : SPEAKERS_STEREO);\n                plc_out.format = AUDIO_FORMAT_FLOAT_PLANAR;\n                plc_out.timestamp = os_gettime_ns();\n                obs_source_output_audio(ctx->source, &plc_out);\n            }\n        }\n#endif\n\n        if (hdr.codec == 0) {\n            /* PCM 24-bit Lossless */\n            size_t need = (size_t)frames * hdr.channels * 3;\n            if (payload_len < need) continue;\n            for (uint32_t f = 0; f < frames; f++) {\n                for (uint8_t ch = 0; ch < hdr.channels; ch++) {\n                    size_t off = ((size_t)f * hdr.channels + ch) * 3;\n                    int32_t v = (int32_t)payload[off]\n                              | ((int32_t)payload[off + 1] << 8)\n                              | ((int32_t)payload[off + 2] << 16);\n                    if (v & 0x800000) v |= ~0xFFFFFF;\n                    pcm_planar[ch * frames + f] = (float)v / 8388608.0f;\n                }\n            }\n        } else if (hdr.codec == 1) {\n            /* PCM 16-bit Lossless */\n            size_t need = (size_t)frames * hdr.channels * 2;\n            if (payload_len < need) continue;\n            for (uint32_t f = 0; f < frames; f++) {\n                for (uint8_t ch = 0; ch < hdr.channels; ch++) {\n                    size_t off = ((size_t)f * hdr.channels + ch) * 2;\n                    int16_t s = (int16_t)((uint16_t)payload[off] | ((uint16_t)payload[off + 1] << 8));\n                    pcm_planar[ch * frames + f] = (float)s / 32768.0f;\n                }\n            }\n#if defined(LANBRIDGE_HAS_OPUS)\n        } else if (hdr.codec == 3) {\n            /* Opus Low-Delay */\n            if (!ctx->opus_dec || ctx->opus_rate != hdr.sample_rate || ctx->opus_ch != hdr.channels) {\n                if (ctx->opus_dec) opus_decoder_destroy(ctx->opus_dec);\n                int err = OPUS_OK;\n                ctx->opus_dec = opus_decoder_create((opus_int32)hdr.sample_rate, hdr.channels, &err);\n                ctx->opus_rate = hdr.sample_rate;\n                ctx->opus_ch = hdr.channels;\n            }\n            if (!ctx->opus_dec) continue;\n            int decoded = opus_decode_float(ctx->opus_dec, payload, (opus_int32)payload_len,\n                                            pcm_interleaved, (int)frames, 0);\n            if (decoded <= 0) continue;\n            frames = (uint32_t)decoded;\n            for (uint32_t f = 0; f < frames; f++) {\n                for (uint8_t ch = 0; ch < hdr.channels; ch++) {\n                    pcm_planar[ch * frames + f] = pcm_interleaved[f * hdr.channels + ch];\n                }\n            }\n#endif\n        } else {\n            continue;\n        }\n\n        ctx->last_seq = hdr.sequence;\n        ctx->has_last_seq = true;\n\n        struct obs_source_audio out = {0};\n        for (uint8_t ch = 0; ch < hdr.channels; ch++) {\n            out.data[ch] = (const uint8_t *)(pcm_planar + ch * frames);\n        }\n        out.frames = frames;\n        out.samples_per_sec = hdr.sample_rate;\n        out.speakers = (hdr.channels == 1) ? SPEAKERS_MONO\n                     : (hdr.channels == 4 ? SPEAKERS_4POINT0 : SPEAKERS_STEREO);\n        out.format = AUDIO_FORMAT_FLOAT_PLANAR;\n        out.timestamp = os_gettime_ns();\n\n        obs_source_output_audio(ctx->source, &out);\n    }\n}\n\n#ifdef _WIN32\nstatic DWORD WINAPI lanbridge_rx_thread(LPVOID data) {\n    lanb_rx_loop((struct lanbridge_source *)data);\n    return 0;\n}\n#else\nstatic void *lanbridge_rx_thread(void *data) {\n    lanb_rx_loop((struct lanbridge_source *)data);\n    return NULL;\n}\n#endif\n\nstatic void lanb_stop_worker(struct lanbridge_source *ctx) {\n    ctx->active = false;\n    if (ctx->sock != LANB_INVALID_SOCK) {\n        lanb_close_sock(ctx->sock);\n        ctx->sock = LANB_INVALID_SOCK;\n    }\n    if (ctx->thread_started) {\n#ifdef _WIN32\n        WaitForSingleObject(ctx->thread, 1500);\n        CloseHandle(ctx->thread);\n        ctx->thread = NULL;\n#else\n        pthread_join(ctx->thread, NULL);\n#endif\n        ctx->thread_started = false;\n    }\n}\n\nstatic void lanb_start_worker(struct lanbridge_source *ctx) {\n    lanb_stop_worker(ctx);\n    ctx->has_last_seq = false;\n\n    ctx->sock = socket(AF_INET, SOCK_DGRAM, 0);\n    if (ctx->sock == LANB_INVALID_SOCK) {\n        blog(LOG_ERROR, \"[obs-lanbridge] Failed to create UDP socket\");\n        return;\n    }\n\n    int reuse = 1;\n    setsockopt(ctx->sock, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof(reuse));\n\n#ifdef _WIN32\n    DWORD timeout_ms = 200;\n    setsockopt(ctx->sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout_ms, sizeof(timeout_ms));\n#else\n    struct timeval tv;\n    tv.tv_sec = 0;\n    tv.tv_usec = 200000;\n    setsockopt(ctx->sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));\n#endif\n\n    struct sockaddr_in addr;\n    memset(&addr, 0, sizeof(addr));\n    addr.sin_family = AF_INET;\n    addr.sin_addr.s_addr = htonl(INADDR_ANY);\n    addr.sin_port = htons(ctx->port);\n    if (bind(ctx->sock, (struct sockaddr *)&addr, (lanb_socklen_t)sizeof(addr)) != 0) {\n        blog(LOG_ERROR, \"[obs-lanbridge] Failed to bind UDP port %u\", (unsigned)ctx->port);\n        lanb_close_sock(ctx->sock);\n        ctx->sock = LANB_INVALID_SOCK;\n        return;\n    }\n\n    if (lanb_is_multicast_ip(ctx->multicast_ip)) {\n        struct ip_mreq mreq;\n        memset(&mreq, 0, sizeof(mreq));\n        if (inet_pton(AF_INET, ctx->multicast_ip, &mreq.imr_multiaddr) == 1) {\n            mreq.imr_interface.s_addr = htonl(INADDR_ANY);\n            setsockopt(ctx->sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&mreq, sizeof(mreq));\n        }\n    }\n\n    ctx->active = true;\n#ifdef _WIN32\n    ctx->thread = CreateThread(NULL, 0, lanbridge_rx_thread, ctx, 0, NULL);\n    ctx->thread_started = (ctx->thread != NULL);\n#else\n    ctx->thread_started = (pthread_create(&ctx->thread, NULL, lanbridge_rx_thread, ctx) == 0);\n#endif\n    blog(LOG_INFO, \"[obs-lanbridge] Listening on %s:%u (stream=\\\"%s\\\" id=#%08X enc=%s)\",\n         ctx->multicast_ip, (unsigned)ctx->port,\n         ctx->stream_name[0] ? ctx->stream_name : \"*\",\n         (unsigned)ctx->expected_stream_id,\n         ctx->enc_enabled ? \"ON\" : \"OFF\");\n}\n\nstatic const char *lanb_get_name(void *unused) {\n    UNUSED_PARAMETER(unused);\n    return \"LanBridge Audio Input\";\n}\n\nstatic obs_properties_t *lanb_properties(void *unused) {\n    UNUSED_PARAMETER(unused);\n    obs_properties_t *props = obs_properties_create();\n    obs_properties_add_text(props, \"host\", \"Multicast / Sender IP\", OBS_TEXT_DEFAULT);\n    obs_properties_add_int(props, \"port\", \"UDP Port\", 1024, 65535, 1);\n    obs_properties_add_text(props, \"stream_name\", \"Stream Name Filter (empty or * = any)\", OBS_TEXT_DEFAULT);\n    obs_properties_add_text(props, \"psk\", \"Encryption Key / PSK (optional, any length)\", OBS_TEXT_PASSWORD);\n    return props;\n}\n\nstatic void lanb_defaults(obs_data_t *settings) {\n    obs_data_set_default_string(settings, \"host\", \"239.255.10.10\");\n    obs_data_set_default_int(settings, \"port\", 49160);\n    obs_data_set_default_string(settings, \"stream_name\", \"\");\n    obs_data_set_default_string(settings, \"psk\", \"\");\n}\n\nstatic void lanb_apply_filter_and_key(struct lanbridge_source *ctx, obs_data_t *settings) {\n    lanb_copy_trimmed(ctx->stream_name, sizeof(ctx->stream_name),\n                      obs_data_get_string(settings, \"stream_name\"));\n    ctx->expected_stream_id = lanb_hash_stream_name(ctx->stream_name);\n\n    lanb_copy_trimmed(ctx->psk, sizeof(ctx->psk), obs_data_get_string(settings, \"psk\"));\n    uint64_t k0 = 0, k1 = 0;\n    bool enc = false;\n    lanb_derive_keys(ctx->psk, &k0, &k1, &enc);\n    ctx->key0 = k0;\n    ctx->key1 = k1;\n    ctx->enc_enabled = enc;\n}\n\nstatic void lanb_update(void *data, obs_data_t *settings) {\n    struct lanbridge_source *ctx = data;\n    char new_host[64];\n    lanb_copy_trimmed(new_host, sizeof(new_host), obs_data_get_string(settings, \"host\"));\n    if (new_host[0] == '\\0') strcpy(new_host, \"239.255.10.10\");\n    uint16_t new_port = (uint16_t)obs_data_get_int(settings, \"port\");\n    if (new_port < 1024) new_port = 49160;\n\n    bool net_changed = (strcmp(new_host, ctx->multicast_ip) != 0) || (new_port != ctx->port);\n    lanb_apply_filter_and_key(ctx, settings);\n\n    if (net_changed) {\n        strcpy(ctx->multicast_ip, new_host);\n        ctx->port = new_port;\n        lanb_start_worker(ctx);\n    } else {\n        blog(LOG_INFO, \"[obs-lanbridge] Updated filter=\\\"%s\\\" (#%08X) enc=%s\",\n             ctx->stream_name[0] ? ctx->stream_name : \"*\",\n             (unsigned)ctx->expected_stream_id,\n             ctx->enc_enabled ? \"ON\" : \"OFF\");\n    }\n}\n\nstatic void *lanb_create(obs_data_t *settings, obs_source_t *source) {\n    struct lanbridge_source *ctx = bzalloc(sizeof(*ctx));\n    ctx->source = source;\n    ctx->sock = LANB_INVALID_SOCK;\n#ifdef _WIN32\n    WSADATA wsa;\n    ctx->wsa_started = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);\n#endif\n    lanb_copy_trimmed(ctx->multicast_ip, sizeof(ctx->multicast_ip),\n                      obs_data_get_string(settings, \"host\"));\n    if (ctx->multicast_ip[0] == '\\0') strcpy(ctx->multicast_ip, \"239.255.10.10\");\n    long long p = obs_data_get_int(settings, \"port\");\n    ctx->port = (uint16_t)((p >= 1024 && p <= 65535) ? p : 49160);\n\n    lanb_apply_filter_and_key(ctx, settings);\n    lanb_start_worker(ctx);\n    return ctx;\n}\n\nstatic void lanb_destroy(void *data) {\n    struct lanbridge_source *ctx = data;\n    lanb_stop_worker(ctx);\n#if defined(LANBRIDGE_HAS_OPUS)\n    if (ctx->opus_dec) opus_decoder_destroy(ctx->opus_dec);\n#endif\n#ifdef _WIN32\n    if (ctx->wsa_started) WSACleanup();\n#endif\n    bfree(ctx);\n}\n\nstatic struct obs_source_info lanbridge_source_info = {\n    .id = \"lanbridge_audio_input\",\n    .type = OBS_SOURCE_TYPE_INPUT,\n    .output_flags = OBS_SOURCE_AUDIO,\n    .get_name = lanb_get_name,\n    .create = lanb_create,\n    .destroy = lanb_destroy,\n    .update = lanb_update,\n    .get_properties = lanb_properties,\n    .get_defaults = lanb_defaults,\n};\n\nbool obs_module_load(void) {\n    obs_register_source(&lanbridge_source_info);\n    return true;\n}\n";
+  const obsCmakeLists = "cmake_minimum_required(VERSION 3.22)\nproject(obs-lanbridge VERSION 1.2.0 LANGUAGES C)\n\nset(CMAKE_C_STANDARD 11)\nset(CMAKE_POSITION_INDEPENDENT_CODE ON)\nset(CMAKE_OSX_ARCHITECTURES \"arm64;x86_64\" CACHE STRING \"macOS universal binary\")\n\noption(ENABLE_OPUS \"Enable Opus low-delay decoding and PLC\" ON)\nset(LIBOBS_INCLUDE_DIR \"\" CACHE PATH \"Path to obs-studio libobs headers directory\")\nset(LIBOBS_LIBRARY \"\" CACHE FILEPATH \"Path to obs.lib / libobs import library (Windows)\")\n\ninclude(FetchContent)\n\nif(ENABLE_OPUS)\n    set(OPUS_BUILD_TESTING OFF CACHE BOOL \"\" FORCE)\n    set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL \"\" FORCE)\n    FetchContent_Declare(\n        opus\n        GIT_REPOSITORY https://github.com/xiph/opus.git\n        GIT_TAG v1.5.2\n        GIT_SHALLOW TRUE\n    )\n    FetchContent_MakeAvailable(opus)\nendif()\n\nadd_library(obs-lanbridge MODULE\n    src/obs-lanbridge.c\n)\n\nset_target_properties(obs-lanbridge PROPERTIES\n    PREFIX \"\"\n    OUTPUT_NAME \"obs-lanbridge\"\n)\n\nif(ENABLE_OPUS)\n    target_compile_definitions(obs-lanbridge PRIVATE LANBRIDGE_HAS_OPUS=1)\n    target_link_libraries(obs-lanbridge PRIVATE opus)\nendif()\n\nif(WIN32)\n    target_compile_definitions(obs-lanbridge PRIVATE\n        _CRT_SECURE_NO_WARNINGS\n        _WINSOCK_DEPRECATED_NO_WARNINGS\n    )\n    if(LIBOBS_INCLUDE_DIR AND LIBOBS_LIBRARY)\n        target_include_directories(obs-lanbridge PRIVATE \"${LIBOBS_INCLUDE_DIR}\")\n        target_link_libraries(obs-lanbridge PRIVATE \"${LIBOBS_LIBRARY}\" ws2_32)\n    else()\n        find_package(libobs REQUIRED)\n        target_link_libraries(obs-lanbridge PRIVATE OBS::libobs ws2_32)\n    endif()\nelseif(APPLE)\n    if(LIBOBS_INCLUDE_DIR)\n        target_include_directories(obs-lanbridge PRIVATE \"${LIBOBS_INCLUDE_DIR}\")\n    else()\n        find_package(libobs REQUIRED)\n        target_link_libraries(obs-lanbridge PRIVATE OBS::libobs)\n    endif()\n    set_target_properties(obs-lanbridge PROPERTIES\n        BUNDLE TRUE\n        BUNDLE_EXTENSION \"plugin\"\n    )\n    target_link_options(obs-lanbridge PRIVATE -Wl,-undefined,dynamic_lookup)\nelse()\n    find_package(PkgConfig QUIET)\n    if(PKG_CONFIG_FOUND)\n        pkg_check_modules(LIBOBS QUIET libobs)\n    endif()\n    if(LIBOBS_INCLUDE_DIR)\n        target_include_directories(obs-lanbridge PRIVATE \"${LIBOBS_INCLUDE_DIR}\")\n        if(LIBOBS_LIBRARY)\n            target_link_libraries(obs-lanbridge PRIVATE \"${LIBOBS_LIBRARY}\")\n        endif()\n    elseif(LIBOBS_FOUND)\n        target_include_directories(obs-lanbridge PRIVATE ${LIBOBS_INCLUDE_DIRS})\n        target_link_libraries(obs-lanbridge PRIVATE ${LIBOBS_LIBRARIES})\n    else()\n        find_package(libobs REQUIRED)\n        target_link_libraries(obs-lanbridge PRIVATE OBS::libobs)\n    endif()\n    target_link_libraries(obs-lanbridge PRIVATE pthread)\nendif()\n";
+  const obsLocaleIni = "LanBridgeInput=\"LanBridge Audio Input\"\n";
+  const obsInstallPs1 = "$ErrorActionPreference = \"Stop\"\n\n$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path\n$destRoot = Join-Path $env:ProgramData \"obs-studio\\plugins\\obs-lanbridge\"\n$destBin = Join-Path $destRoot \"bin\\64bit\"\n$destData = Join-Path $destRoot \"data\\locale\"\n\n$srcDll = Join-Path $scriptDir \"obs-lanbridge\\bin\\64bit\\obs-lanbridge.dll\"\nif (-not (Test-Path $srcDll)) {\n    $srcDll = Join-Path $scriptDir \"obs-lanbridge.dll\"\n}\nif (-not (Test-Path $srcDll)) {\n    throw \"obs-lanbridge.dll not found next to install-windows.ps1\"\n}\n\nNew-Item -ItemType Directory -Force -Path $destBin | Out-Null\nNew-Item -ItemType Directory -Force -Path $destData | Out-Null\nCopy-Item -Force $srcDll (Join-Path $destBin \"obs-lanbridge.dll\")\n\n$srcLocale = Join-Path $scriptDir \"obs-lanbridge\\data\\locale\\en-US.ini\"\nif (Test-Path $srcLocale) {\n    Copy-Item -Force $srcLocale (Join-Path $destData \"en-US.ini\")\n}\n\nWrite-Host \"Installed obs-lanbridge to: $destRoot\" -ForegroundColor Green\nWrite-Host \"Restart OBS Studio and add source: LanBridge Audio Input\" -ForegroundColor Cyan\n";
+  const obsStandaloneReadme = "# obs-lanbridge (Standalone OBS Studio Plugin)\n\nОкремий нативний плагін входу аудіо для **OBS Studio** (Windows, Linux, macOS), який приймає потік напряму з плагіна **LanBridge** у Reaper без віртуальних кабелів (VB-CABLE / BlackHole).\n\n## Можливості\n- Протокол **LanBridge v3** (28-байтний заголовок)\n- Фільтрація за **Stream Name Filter** (кілька окремих потоків на одній IP/порту; пусто або `*` — приймати будь-який)\n- Точне **PSK-шифрування** (будь-якої довжини; TX і RX повинні мати однаковий ключ або обидва порожні)\n- Кодеки: **PCM 24-bit**, **PCM 16-bit**, **Opus Low-Delay** (із PLC при втраті пакетів)\n- Живе оновлення `Host`, `Port`, `Stream Name Filter` і `PSK` без перезапуску OBS\n\n## Встановлення (Windows)\n1. Завантажте артефакт **`obs-lanbridge-Windows-x64`** із GitHub Actions (`Build OBS Plugin`).\n2. Розпакуйте архів і запустіть у PowerShell (від імені адміністратора):\n   ```powershell\n   .\\install-windows.ps1\n   ```\n   Скрипт автоматично створить `C:\\ProgramData\\obs-studio\\plugins\\obs-lanbridge\\bin\\64bit\\` і скопіює `obs-lanbridge.dll`.\n3. Перезапустіть **OBS Studio** → **Sources** → **`+`** → **LanBridge Audio Input**.\n4. Вкажіть `Multicast / Sender IP` (`239.255.10.10`), `UDP Port` (`49160`), за потреби `Stream Name Filter` і `PSK`.\n\n## Встановлення (Linux)\n```bash\nmkdir -p ~/.config/obs-studio/plugins/obs-lanbridge/bin/64bit/\ncp obs-lanbridge/bin/64bit/obs-lanbridge.so ~/.config/obs-studio/plugins/obs-lanbridge/bin/64bit/\n```\n\n## Встановлення (macOS)\n```bash\nmkdir -p ~/Library/Application\\ Support/obs-studio/plugins/\ncp -R obs-lanbridge.plugin ~/Library/Application\\ Support/obs-studio/plugins/\n```\n";
+  const obsWorkflowYml = "name: Build OBS Plugin (obs-lanbridge)\n\non:\n  push:\n    branches: [ main, master ]\n    paths:\n      - \"obs-lanbridge/**\"\n      - \".github/workflows/build-obs.yml\"\n  pull_request:\n    branches: [ main, master ]\n    paths:\n      - \"obs-lanbridge/**\"\n      - \".github/workflows/build-obs.yml\"\n  workflow_dispatch:\n\njobs:\n  build-windows:\n    name: Build obs-lanbridge (Windows x64)\n    runs-on: windows-2022\n    steps:\n      - name: Checkout repository\n        uses: actions/checkout@v4\n\n      - name: Setup MSVC developer tools (dumpbin, lib)\n        uses: ilammy/msvc-dev-cmd@v1\n        with:\n          arch: x64\n\n      - name: Prepare libobs headers and obs.lib from OBS Studio 30.2.3\n        shell: pwsh\n        run: |\n          $ErrorActionPreference = \"Stop\"\n          $obsVer = \"30.2.3\"\n          $sdk = Join-Path $PWD \"obs-sdk\"\n          New-Item -ItemType Directory -Force -Path \"$sdk\\bin\", \"$sdk\\src\" | Out-Null\n\n          Write-Host \"Downloading OBS Studio $obsVer Windows ZIP (for obs.dll)...\"\n          $winZip = Join-Path $sdk \"obs-win.zip\"\n          Invoke-WebRequest -Uri \"https://github.com/obsproject/obs-studio/releases/download/$obsVer/OBS-Studio-$obsVer-Windows.zip\" -OutFile $winZip\n          tar -xf $winZip -C \"$sdk\\bin\" \"bin/64bit/obs.dll\"\n          Copy-Item \"$sdk\\bin\\bin\\64bit\\obs.dll\" \"$sdk\\obs.dll\" -Force\n\n          Write-Host \"Downloading OBS Studio $obsVer source headers (libobs only)...\"\n          $srcTar = Join-Path $sdk \"obs-src.tar.gz\"\n          Invoke-WebRequest -Uri \"https://github.com/obsproject/obs-studio/archive/refs/tags/$obsVer.tar.gz\" -OutFile $srcTar\n          tar -xzf $srcTar -C \"$sdk\\src\" \"obs-studio-$obsVer/libobs\"\n\n          $includeDir = \"$sdk\\src\\obs-studio-$obsVer\\libobs\"\n          $obsConfig = @(\n            '#pragma once',\n            \"#define OBS_VERSION `\"$obsVer`\"\",\n            \"#define OBS_VERSION_CANONICAL `\"$obsVer`\"\",\n            '#define OBS_DATA_PATH \"../../data\"',\n            '#define OBS_PLUGIN_DESTINATION \"obs-plugins/64bit\"'\n          ) -join \"`r`n\"\n          Set-Content -Encoding ASCII -Path \"$includeDir\\obsconfig.h\" -Value $obsConfig\n\n          Write-Host \"Generating obs.lib import library from obs.dll...\"\n          $exports = dumpbin /nologo /exports \"$sdk\\obs.dll\"\n          $defLines = @(\"LIBRARY obs\", \"EXPORTS\")\n          foreach ($line in $exports) {\n            if ($line -match '^\\s+\\d+\\s+[0-9A-Fa-f]+\\s+[0-9A-Fa-f]+\\s+([A-Za-z_][A-Za-z0-9_]*)\\b') {\n              $defLines += \"  $($Matches[1])\"\n            }\n          }\n          if ($defLines.Count -lt 50) {\n            throw \"Failed to parse obs.dll exports (found $($defLines.Count - 2))\"\n          }\n          $defLines | Set-Content -Encoding ASCII \"$sdk\\obs.def\"\n          lib /nologo /def:\"$sdk\\obs.def\" /out:\"$sdk\\obs.lib\" /machine:X64\n          if (-not (Test-Path \"$sdk\\obs.lib\")) { throw \"obs.lib was not created\" }\n\n      - name: Configure and build obs-lanbridge (Windows)\n        shell: bash\n        run: |\n          SDK_DIR=\"$(pwd -W)/obs-sdk\"\n          cmake -S obs-lanbridge -B build-obs -G \"Visual Studio 17 2022\" -A x64 \\\n            -DCMAKE_BUILD_TYPE=Release \\\n            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \\\n            -DENABLE_OPUS=ON \\\n            -DLIBOBS_INCLUDE_DIR=\"${SDK_DIR}/src/obs-studio-30.2.3/libobs\" \\\n            -DLIBOBS_LIBRARY=\"${SDK_DIR}/obs.lib\"\n          cmake --build build-obs --config Release --parallel\n\n      - name: Package Windows OBS plugin\n        shell: bash\n        run: |\n          mkdir -p dist-obs/obs-lanbridge/bin/64bit dist-obs/obs-lanbridge/data/locale\n          find build-obs -maxdepth 5 -type f -name \"obs-lanbridge.dll\" -exec cp {} dist-obs/obs-lanbridge/bin/64bit/ \\;\n          cp obs-lanbridge/data/obs-plugins/obs-lanbridge/locale/en-US.ini dist-obs/obs-lanbridge/data/locale/\n          cp obs-lanbridge/install-windows.ps1 dist-obs/\n          cp obs-lanbridge/README.md dist-obs/\n          test -f dist-obs/obs-lanbridge/bin/64bit/obs-lanbridge.dll\n          ls -laR dist-obs/\n\n      - name: Upload Windows OBS plugin artifact\n        uses: actions/upload-artifact@v4\n        with:\n          name: obs-lanbridge-Windows-x64\n          path: dist-obs/\n          retention-days: 30\n\n  build-linux:\n    name: Build obs-lanbridge (Linux x64)\n    runs-on: ubuntu-24.04\n    steps:\n      - name: Checkout repository\n        uses: actions/checkout@v4\n\n      - name: Install libobs-dev\n        run: |\n          sudo apt-get update\n          sudo apt-get install -y ninja-build pkg-config libobs-dev\n\n      - name: Configure and build obs-lanbridge (Linux)\n        run: |\n          cmake -S obs-lanbridge -B build-obs -G \"Ninja\" \\\n            -DCMAKE_BUILD_TYPE=Release \\\n            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \\\n            -DENABLE_OPUS=ON\n          cmake --build build-obs --config Release --parallel\n\n      - name: Package Linux OBS plugin\n        run: |\n          mkdir -p dist-obs/obs-lanbridge/bin/64bit dist-obs/obs-lanbridge/data/locale\n          find build-obs -maxdepth 5 -type f -name \"obs-lanbridge.so\" -exec cp {} dist-obs/obs-lanbridge/bin/64bit/ \\;\n          cp obs-lanbridge/data/obs-plugins/obs-lanbridge/locale/en-US.ini dist-obs/obs-lanbridge/data/locale/\n          cp obs-lanbridge/README.md dist-obs/\n          test -f dist-obs/obs-lanbridge/bin/64bit/obs-lanbridge.so\n          ls -laR dist-obs/\n\n      - name: Upload Linux OBS plugin artifact\n        uses: actions/upload-artifact@v4\n        with:\n          name: obs-lanbridge-Linux-x64\n          path: dist-obs/\n          retention-days: 30\n\n  build-macos:\n    name: Build obs-lanbridge (macOS Universal)\n    runs-on: macos-latest\n    steps:\n      - name: Checkout repository\n        uses: actions/checkout@v4\n\n      - name: Download OBS Studio 30.2.3 libobs headers\n        run: |\n          mkdir -p obs-sdk/src\n          curl -sSL \"https://github.com/obsproject/obs-studio/archive/refs/tags/30.2.3.tar.gz\" -o obs-sdk/obs-src.tar.gz\n          tar -xzf obs-sdk/obs-src.tar.gz -C obs-sdk/src \"obs-studio-30.2.3/libobs\"\n          cat > obs-sdk/src/obs-studio-30.2.3/libobs/obsconfig.h <<'EOF'\n          #pragma once\n          #define OBS_VERSION \"30.2.3\"\n          #define OBS_VERSION_CANONICAL \"30.2.3\"\n          #define OBS_DATA_PATH \"../../data\"\n          #define OBS_PLUGIN_DESTINATION \"obs-plugins\"\n          EOF\n\n      - name: Configure and build obs-lanbridge (macOS)\n        run: |\n          cmake -S obs-lanbridge -B build-obs -G \"Xcode\" \\\n            -DCMAKE_BUILD_TYPE=Release \\\n            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \\\n            -DCMAKE_OSX_ARCHITECTURES=\"arm64;x86_64\" \\\n            -DENABLE_OPUS=ON \\\n            -DLIBOBS_INCLUDE_DIR=\"$(pwd)/obs-sdk/src/obs-studio-30.2.3/libobs\"\n          cmake --build build-obs --config Release --parallel\n\n      - name: Package macOS OBS plugin\n        run: |\n          mkdir -p dist-obs\n          find build-obs -maxdepth 5 -name \"obs-lanbridge.plugin\" -exec cp -R {} dist-obs/ \\;\n          cp obs-lanbridge/README.md dist-obs/\n          ls -la dist-obs/\n\n      - name: Upload macOS OBS plugin artifact\n        uses: actions/upload-artifact@v4\n        with:\n          name: obs-lanbridge-macOS-Universal\n          path: dist-obs/\n          retention-days: 30\n";
 
   const enabledOsEntries: string[] = [];
   if (config.platforms.windows) {
@@ -2592,7 +2317,7 @@ git push origin v${config.version}
       path: 'Source/Net/LanProtocol.h',
       language: 'cpp',
       category: 'network',
-      summary: 'Протокол v2: 24-байтний заголовок аудіо + 68-байтний Discovery Beacon',
+      summary: 'Протокол v3: 28-байтний заголовок + Stream Name ID + Discovery Beacon',
       content: lanProtocolHeader,
     },
     {
@@ -2671,6 +2396,48 @@ git push origin v${config.version}
       category: 'dsp',
       summary: 'Темна студійна графіка вікна VST3/AU/CLAP зі статистикою втрат',
       content: editorCpp,
+    },
+    {
+      path: '.github/workflows/build-obs.yml',
+      language: 'yaml',
+      category: 'ci',
+      summary: 'Окремий GitHub Actions для збірки obs-lanbridge (.dll, .so, .plugin)',
+      content: obsWorkflowYml,
+    },
+    {
+      path: 'obs-lanbridge/CMakeLists.txt',
+      language: 'cmake',
+      category: 'obs',
+      summary: 'Окремий CMake-проєкт для плагіна OBS Studio',
+      content: obsCmakeLists,
+    },
+    {
+      path: 'obs-lanbridge/src/obs-lanbridge.c',
+      language: 'c',
+      category: 'obs',
+      summary: 'Окремий нативний плагін OBS (Win/Linux/macOS, v3, Stream Name, PSK, Opus PLC)',
+      content: obsPluginC,
+    },
+    {
+      path: 'obs-lanbridge/data/obs-plugins/obs-lanbridge/locale/en-US.ini',
+      language: 'cmake',
+      category: 'obs',
+      summary: 'Локалізація OBS Studio для obs-lanbridge',
+      content: obsLocaleIni,
+    },
+    {
+      path: 'obs-lanbridge/install-windows.ps1',
+      language: 'cmake',
+      category: 'obs',
+      summary: 'PowerShell-інсталятор obs-lanbridge.dll у ProgramData для Windows',
+      content: obsInstallPs1,
+    },
+    {
+      path: 'obs-lanbridge/README.md',
+      language: 'markdown',
+      category: 'obs',
+      summary: 'Інструкція встановлення окремого плагіна OBS Studio',
+      content: obsStandaloneReadme,
     },
     {
       path: 'Source/ObsBridge/obs-lanbridge.c',

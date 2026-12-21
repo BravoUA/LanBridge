@@ -132,7 +132,7 @@ void LanBridgeAudioProcessor::applyNetworkSettings(const juce::String& host, int
         targetPort_ = juce::jlimit(1024, 65535, port);
         const auto trimmedName = streamName.trim();
         streamName_ = isTx ? (trimmedName.isNotEmpty() ? trimmedName : "Reaper Master") : trimmedName;
-        pskKey_ = psk;
+        pskKey_ = psk.trim();
         apvts.state.setProperty("targetHost", targetHost_, nullptr);
         apvts.state.setProperty("targetPort", targetPort_, nullptr);
         apvts.state.setProperty("streamName", streamName_, nullptr);

@@ -1,0 +1,181 @@
+name: Build OBS Plugin (obs-lanbridge)
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - "obs-lanbridge/**"
+      - ".github/workflows/build-obs.yml"
+  pull_request:
+    branches: [ main, master ]
+    paths:
+      - "obs-lanbridge/**"
+      - ".github/workflows/build-obs.yml"
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    name: Build obs-lanbridge (Windows x64)
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC developer tools (dumpbin, lib)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Prepare libobs headers and obs.lib from OBS Studio 30.2.3
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $obsVer = "30.2.3"
+          $sdk = Join-Path $PWD "obs-sdk"
+          New-Item -ItemType Directory -Force -Path "$sdk\bin", "$sdk\src" | Out-Null
+
+          Write-Host "Downloading OBS Studio $obsVer Windows ZIP (for obs.dll)..."
+          $winZip = Join-Path $sdk "obs-win.zip"
+          Invoke-WebRequest -Uri "https://github.com/obsproject/obs-studio/releases/download/$obsVer/OBS-Studio-$obsVer-Windows.zip" -OutFile $winZip
+          tar -xf $winZip -C "$sdk\bin" "bin/64bit/obs.dll"
+          Copy-Item "$sdk\bin\bin\64bit\obs.dll" "$sdk\obs.dll" -Force
+
+          Write-Host "Downloading OBS Studio $obsVer source headers (libobs only)..."
+          $srcTar = Join-Path $sdk "obs-src.tar.gz"
+          Invoke-WebRequest -Uri "https://github.com/obsproject/obs-studio/archive/refs/tags/$obsVer.tar.gz" -OutFile $srcTar
+          tar -xzf $srcTar -C "$sdk\src" "obs-studio-$obsVer/libobs"
+
+          $includeDir = "$sdk\src\obs-studio-$obsVer\libobs"
+          $obsConfig = @(
+            '#pragma once',
+            "#define OBS_VERSION `"$obsVer`"",
+            "#define OBS_VERSION_CANONICAL `"$obsVer`"",
+            '#define OBS_DATA_PATH "../../data"',
+            '#define OBS_PLUGIN_DESTINATION "obs-plugins/64bit"'
+          ) -join "`r`n"
+          Set-Content -Encoding ASCII -Path "$includeDir\obsconfig.h" -Value $obsConfig
+
+          Write-Host "Generating obs.lib import library from obs.dll..."
+          $exports = dumpbin /nologo /exports "$sdk\obs.dll"
+          $defLines = @("LIBRARY obs", "EXPORTS")
+          foreach ($line in $exports) {
+            if ($line -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+([A-Za-z_][A-Za-z0-9_]*)\b') {
+              $defLines += "  $($Matches[1])"
+            }
+          }
+          if ($defLines.Count -lt 50) {
+            throw "Failed to parse obs.dll exports (found $($defLines.Count - 2))"
+          }
+          $defLines | Set-Content -Encoding ASCII "$sdk\obs.def"
+          lib /nologo /def:"$sdk\obs.def" /out:"$sdk\obs.lib" /machine:X64
+          if (-not (Test-Path "$sdk\obs.lib")) { throw "obs.lib was not created" }
+
+      - name: Configure and build obs-lanbridge (Windows)
+        shell: bash
+        run: |
+          SDK_DIR="$(pwd -W)/obs-sdk"
+          cmake -S obs-lanbridge -B build-obs -G "Visual Studio 17 2022" -A x64 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DENABLE_OPUS=ON \
+            -DLIBOBS_INCLUDE_DIR="${SDK_DIR}/src/obs-studio-30.2.3/libobs" \
+            -DLIBOBS_LIBRARY="${SDK_DIR}/obs.lib"
+          cmake --build build-obs --config Release --parallel
+
+      - name: Package Windows OBS plugin
+        shell: bash
+        run: |
+          mkdir -p dist-obs/obs-lanbridge/bin/64bit dist-obs/obs-lanbridge/data/locale
+          find build-obs -maxdepth 5 -type f -name "obs-lanbridge.dll" -exec cp {} dist-obs/obs-lanbridge/bin/64bit/ \;
+          cp obs-lanbridge/data/obs-plugins/obs-lanbridge/locale/en-US.ini dist-obs/obs-lanbridge/data/locale/
+          cp obs-lanbridge/install-windows.ps1 dist-obs/
+          cp obs-lanbridge/README.md dist-obs/
+          test -f dist-obs/obs-lanbridge/bin/64bit/obs-lanbridge.dll
+          ls -laR dist-obs/
+
+      - name: Upload Windows OBS plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: obs-lanbridge-Windows-x64
+          path: dist-obs/
+          retention-days: 30
+
+  build-linux:
+    name: Build obs-lanbridge (Linux x64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install libobs-dev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config libobs-dev
+
+      - name: Configure and build obs-lanbridge (Linux)
+        run: |
+          cmake -S obs-lanbridge -B build-obs -G "Ninja" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DENABLE_OPUS=ON
+          cmake --build build-obs --config Release --parallel
+
+      - name: Package Linux OBS plugin
+        run: |
+          mkdir -p dist-obs/obs-lanbridge/bin/64bit dist-obs/obs-lanbridge/data/locale
+          find build-obs -maxdepth 5 -type f -name "obs-lanbridge.so" -exec cp {} dist-obs/obs-lanbridge/bin/64bit/ \;
+          cp obs-lanbridge/data/obs-plugins/obs-lanbridge/locale/en-US.ini dist-obs/obs-lanbridge/data/locale/
+          cp obs-lanbridge/README.md dist-obs/
+          test -f dist-obs/obs-lanbridge/bin/64bit/obs-lanbridge.so
+          ls -laR dist-obs/
+
+      - name: Upload Linux OBS plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: obs-lanbridge-Linux-x64
+          path: dist-obs/
+          retention-days: 30
+
+  build-macos:
+    name: Build obs-lanbridge (macOS Universal)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download OBS Studio 30.2.3 libobs headers
+        run: |
+          mkdir -p obs-sdk/src
+          curl -sSL "https://github.com/obsproject/obs-studio/archive/refs/tags/30.2.3.tar.gz" -o obs-sdk/obs-src.tar.gz
+          tar -xzf obs-sdk/obs-src.tar.gz -C obs-sdk/src "obs-studio-30.2.3/libobs"
+          cat > obs-sdk/src/obs-studio-30.2.3/libobs/obsconfig.h <<'EOF'
+          #pragma once
+          #define OBS_VERSION "30.2.3"
+          #define OBS_VERSION_CANONICAL "30.2.3"
+          #define OBS_DATA_PATH "../../data"
+          #define OBS_PLUGIN_DESTINATION "obs-plugins"
+          EOF
+
+      - name: Configure and build obs-lanbridge (macOS)
+        run: |
+          cmake -S obs-lanbridge -B build-obs -G "Xcode" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DENABLE_OPUS=ON \
+            -DLIBOBS_INCLUDE_DIR="$(pwd)/obs-sdk/src/obs-studio-30.2.3/libobs"
+          cmake --build build-obs --config Release --parallel
+
+      - name: Package macOS OBS plugin
+        run: |
+          mkdir -p dist-obs
+          find build-obs -maxdepth 5 -name "obs-lanbridge.plugin" -exec cp -R {} dist-obs/ \;
+          cp obs-lanbridge/README.md dist-obs/
+          ls -la dist-obs/
+
+      - name: Upload macOS OBS plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: obs-lanbridge-macOS-Universal
+          path: dist-obs/
+          retention-days: 30

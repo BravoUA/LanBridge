@@ -54,7 +54,7 @@ LanBridgeAudioProcessorEditor::LanBridgeAudioProcessorEditor(LanBridgeAudioProce
     nameEditor_.setText(processor_.getStreamName(), false);
     addAndMakeVisible(nameEditor_);
 
-    styleDarkEditor(pskEditor_, "Optional PSK (8+ chars)");
+    styleDarkEditor(pskEditor_, "Optional PSK (any length)");
     pskEditor_.setPasswordCharacter(0x2022);
     pskEditor_.setText(processor_.getPskKey(), false);
     addAndMakeVisible(pskEditor_);
@@ -211,8 +211,9 @@ void LanBridgeAudioProcessorEditor::applyNetworkFromUi() {
     const juce::String idTag = sid == 0
         ? "ANY *"
         : "#" + juce::String::toHexString(static_cast<juce::int64>(sid)).paddedLeft('0', 8).toUpperCase();
+    const juce::String encTag = processor_.transport.isEncryptionEnabled() ? " ENC" : " OPEN";
     feedbackText_ = "Applied: " + processor_.transport.getActiveHost() + ":"
-        + juce::String(processor_.transport.getActivePort()) + " [" + idTag + "]";
+        + juce::String(processor_.transport.getActivePort()) + " [" + idTag + encTag + "]";
     feedbackTimer_ = 90;
     repaint();
 }
@@ -300,8 +301,9 @@ void LanBridgeAudioProcessorEditor::paint(juce::Graphics& g) {
             + juce::String::toHexString(static_cast<juce::int64>(activeId)).paddedLeft('0', 8).toUpperCase();
     g.setColour(running ? (isTx ? kAccent : kGreen) : kRed);
     g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
+    const juce::String encBadge = processor_.transport.isEncryptionEnabled() ? " ENC" : " OPEN";
     const juce::String statusText = running
-        ? (isTx ? "TX [" : "RX [") + idBadge + (isTx ? "] -> " : "] <- ")
+        ? (isTx ? "TX [" : "RX [") + idBadge + encBadge + (isTx ? "] -> " : "] <- ")
             + processor_.transport.getActiveHost() + ":" + juce::String(processor_.transport.getActivePort())
         : "STOPPED";
     g.drawText(statusText, 20, 33, 392, 16, juce::Justification::left);
@@ -415,13 +417,13 @@ void LanBridgeAudioProcessorEditor::paint(juce::Graphics& g) {
          / static_cast<float>(processor_.transport.getFifoCapacitySamples())) * 100.0f);
     const juce::String telemetry =
         "Pkts: " + juce::String(processor_.transport.getPacketsTransferred())
-        + "  |  " + juce::String(liveKbps_, 0) + " kbps"
-        + "  |  Lost: " + juce::String(processor_.transport.getDroppedPackets())
-        + "  |  Ignored: " + juce::String(processor_.transport.getIgnoredPackets())
-        + "  |  Ovr: " + juce::String(processor_.transport.getOverruns())
-        + "  |  FIFO: " + juce::String(fifoPct) + "%"
-        + "  |  Lat: " + juce::String(processor_.getEstimatedLatencyMs(), 2) + " ms"
-        + "  |  " + juce::String(processor_.getCurrentSampleRate() / 1000.0, 1) + " kHz";
+        + " | " + juce::String(liveKbps_, 0) + " kbps"
+        + " | Lost: " + juce::String(processor_.transport.getDroppedPackets())
+        + " | Ign: " + juce::String(processor_.transport.getIgnoredPackets())
+        + " | KeyErr: " + juce::String(processor_.transport.getAuthFailedPackets())
+        + " | FIFO: " + juce::String(fifoPct) + "%"
+        + " | " + juce::String(processor_.getEstimatedLatencyMs(), 1) + " ms"
+        + " | " + juce::String(processor_.getCurrentSampleRate() / 1000.0, 1) + " kHz";
 
     g.setColour(kTextMuted);
     g.setFont(juce::FontOptions(11.0f));

@@ -44,7 +44,9 @@ void UdpAudioTransport::startSender(const TransportConfig& cfg) {
     isSenderAtomic_.store(true, std::memory_order_relaxed);
 
     codec_.configure(cfg.codec);
-    cipher_.setPassphrase(cfg.psk.isNotEmpty() ? cfg.psk.toRawUTF8() : nullptr);
+    const auto trimmedPsk = cfg.psk.trim();
+    cipher_.setPassphrase(trimmedPsk.isNotEmpty() ? trimmedPsk.toRawUTF8() : nullptr);
+    encryptionEnabled_.store(cipher_.isEnabled(), std::memory_order_relaxed);
 
     fifo_.reset();
     sequence_ = 0;
@@ -55,6 +57,7 @@ void UdpAudioTransport::startSender(const TransportConfig& cfg) {
     overruns_.store(0, std::memory_order_relaxed);
     droppedPackets_.store(0, std::memory_order_relaxed);
     ignoredPackets_.store(0, std::memory_order_relaxed);
+    authFailedPackets_.store(0, std::memory_order_relaxed);
 
     socket_ = std::make_unique<juce::DatagramSocket>(false);
     socket_->setEnablePortReuse(true);
@@ -99,7 +102,9 @@ void UdpAudioTransport::startReceiver(const TransportConfig& cfg) {
     isSenderAtomic_.store(false, std::memory_order_relaxed);
 
     codec_.configure(cfg.codec);
-    cipher_.setPassphrase(cfg.psk.isNotEmpty() ? cfg.psk.toRawUTF8() : nullptr);
+    const auto trimmedPsk = cfg.psk.trim();
+    cipher_.setPassphrase(trimmedPsk.isNotEmpty() ? trimmedPsk.toRawUTF8() : nullptr);
+    encryptionEnabled_.store(cipher_.isEnabled(), std::memory_order_relaxed);
     drift_.prepare((std::max)(1, static_cast<int>(cfg.codec.channels)),
                    framesPerPacket_ * (std::max)(1, jitterPackets_));
 
@@ -110,6 +115,7 @@ void UdpAudioTransport::startReceiver(const TransportConfig& cfg) {
     overruns_.store(0, std::memory_order_relaxed);
     droppedPackets_.store(0, std::memory_order_relaxed);
     ignoredPackets_.store(0, std::memory_order_relaxed);
+    authFailedPackets_.store(0, std::memory_order_relaxed);
 
     socket_ = std::make_unique<juce::DatagramSocket>(false);
     socket_->setEnablePortReuse(true);
@@ -271,8 +277,14 @@ void UdpAudioTransport::run() {
             lastRxSequence_ = hdr.sequence;
 
             size_t payloadLen = hdr.payloadBytes;
-            if ((hdr.flags & static_cast<uint8_t>(PacketFlags::Encrypted)) != 0) {
+            const bool pktEncrypted = (hdr.flags & static_cast<uint8_t>(PacketFlags::Encrypted)) != 0;
+            if (pktEncrypted != cipher_.isEnabled()) {
+                authFailedPackets_.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            if (pktEncrypted) {
                 if (!cipher_.open(packet.data() + sizeof(FrameHeader), hdr.payloadBytes, hdr.sequence, payloadLen)) {
+                    authFailedPackets_.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
             }

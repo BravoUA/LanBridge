@@ -749,7 +749,7 @@ export function PluginWorkbench({
               {config.enableEncryption && (
                 <div className="space-y-1 pt-1">
                   <label htmlFor="psk-input" className="text-xs text-[#9aa3b2]">
-                    Спільний ключ (PSK, мін. 8 символів)
+                    Спільний ключ (PSK, будь-яка довжина)
                   </label>
                   <input
                     id="psk-input"
@@ -758,6 +758,9 @@ export function PluginWorkbench({
                     onChange={(e) => onChange('encryptionKey', e.target.value)}
                     className="w-full px-3 py-2 text-xs font-mono bg-[#0f1115] border border-[#262b36] rounded-lg text-[#e6e9ef] focus:border-[#e5a93b] focus:outline-none"
                   />
+                  <p className="text-[11px] text-[#6c7587] leading-snug">
+                    TX і RX (або OBS) повинні мати однаковий ключ — при невідповідності пакети блокуються й росте лічильник <code className="font-mono text-[#9aa3b2]">KeyErr</code>.
+                  </p>
                 </div>
               )}
             </div>

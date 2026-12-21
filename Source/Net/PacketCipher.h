@@ -23,7 +23,7 @@ public:
         }
         k0_ = h1;
         k1_ = h2;
-        enabled_ = (key != nullptr && std::strlen(key) >= 8);
+        enabled_ = (key != nullptr && key[0] != '\0');
     }
 
     bool isEnabled() const noexcept { return enabled_; }
