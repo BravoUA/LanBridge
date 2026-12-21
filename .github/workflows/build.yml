@@ -23,7 +23,7 @@ jobs:
           - os: macos-latest
             artifact: LanBridge-macOS-Universal
             generator: "Xcode"
-            extra_flags: "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
+            extra_flags: "-DCMAKE_OSX_ARCHITECTURES=\"arm64;x86_64\""
           - os: ubuntu-24.04
             artifact: LanBridge-Linux-x64
             generator: "Ninja"
@@ -45,8 +45,9 @@ jobs:
           sudo apt-get install -y libobs-dev || true
 
       - name: Configure CMake
+        shell: bash
         run: |
-          cmake -B build -G "${{ matrix.generator }}" \
+          cmake -S . -B build -G "${{ matrix.generator }}" \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_OBS_PLUGIN=ON \
             -DENABLE_DISCOVERY=ON \
@@ -55,6 +56,7 @@ jobs:
             ${{ matrix.extra_flags }}
 
       - name: Build targets
+        shell: bash
         run: cmake --build build --config Release --parallel
 
       - name: Package built artifacts
@@ -68,7 +70,9 @@ jobs:
           find build -maxdepth 6 -name "*.clap" -exec cp -R {} dist/ \;
           find build -maxdepth 6 -name "*.app" -exec cp -R {} dist/ \;
           find build -maxdepth 6 -type f -name "LanBridge.exe" -exec cp {} dist/ \;
-          find build -maxdepth 6 -type f -name "LanBridge" -executable -exec cp {} dist/ \; || true
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            find build -maxdepth 6 -type f -name "LanBridge" -executable -exec cp {} dist/ \; || true
+          fi
           find build -maxdepth 4 -type f \( -name "obs-*.so" -o -name "obs-*.dll" -o -name "obs-*.dylib" \) -exec cp {} dist/ \;
           echo "=== Packaged dist/ ==="
           ls -la dist/

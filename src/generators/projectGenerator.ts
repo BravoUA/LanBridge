@@ -1595,7 +1595,7 @@ bool obs_module_load(void) {
     enabledOsEntries.push(`          - os: macos-latest
             artifact: ${targetName}-macOS-Universal
             generator: "Xcode"
-            extra_flags: "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"`);
+            extra_flags: "-DCMAKE_OSX_ARCHITECTURES=\\"arm64;x86_64\\""`);
   }
   if (config.platforms.linux) {
     enabledOsEntries.push(`          - os: ubuntu-24.04
@@ -1640,8 +1640,9 @@ ${enabledOsEntries.join('\n')}
           ${config.formats.obsSource && config.autoDownloadObsSdk ? 'sudo apt-get install -y libobs-dev || true' : ''}
 
       - name: Configure CMake
+        shell: bash
         run: |
-          cmake -B build -G "\${{ matrix.generator }}" \\
+          cmake -S . -B build -G "\${{ matrix.generator }}" \\
             -DCMAKE_BUILD_TYPE=Release \\
             -DBUILD_OBS_PLUGIN=${config.formats.obsSource ? 'ON' : 'OFF'} \\
             -DENABLE_DISCOVERY=${config.enableDiscovery ? 'ON' : 'OFF'} \\
@@ -1650,6 +1651,7 @@ ${enabledOsEntries.join('\n')}
             \${{ matrix.extra_flags }}
 
       - name: Build targets
+        shell: bash
         run: cmake --build build --config Release --parallel
 
       - name: Package built artifacts
@@ -1663,7 +1665,9 @@ ${enabledOsEntries.join('\n')}
           find build -maxdepth 6 -name "*.clap" -exec cp -R {} dist/ \\;
           find build -maxdepth 6 -name "*.app" -exec cp -R {} dist/ \\;
           find build -maxdepth 6 -type f -name "${targetName}.exe" -exec cp {} dist/ \\;
-          find build -maxdepth 6 -type f -name "${targetName}" -executable -exec cp {} dist/ \\; || true
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            find build -maxdepth 6 -type f -name "${targetName}" -executable -exec cp {} dist/ \\; || true
+          fi
           find build -maxdepth 4 -type f \\( -name "obs-*.so" -o -name "obs-*.dll" -o -name "obs-*.dylib" \\) -exec cp {} dist/ \\;
           echo "=== Packaged dist/ ==="
           ls -la dist/
