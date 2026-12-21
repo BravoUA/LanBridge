@@ -145,6 +145,7 @@ target_compile_definitions(${targetName} PUBLIC
     LANBRIDGE_ENABLE_ASRC=${config.enableDriftAsrc ? '1' : '0'}
     LANBRIDGE_ENABLE_DISCOVERY=${config.enableDiscovery ? '1' : '0'}
     LANBRIDGE_ENABLE_ENCRYPTION=${config.enableEncryption ? '1' : '0'}
+    $<$<PLATFORM_ID:Windows>:NOMINMAX>
     $<$<BOOL:\${ENABLE_OPUS}>:LANBRIDGE_HAS_OPUS=1>
     $<$<BOOL:\${ENABLE_FLAC}>:LANBRIDGE_HAS_FLAC=1>
 )
@@ -850,6 +851,9 @@ private:
 #include <cstring>
 
 #if defined(_WIN32)
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
   #include <winsock2.h>
   #include <ws2tcpip.h>
 #else
@@ -901,7 +905,7 @@ void UdpAudioTransport::startReceiver(const juce::String& bindHost, uint16_t por
     isSender_ = false;
     jitterPackets_ = jitterPackets;
     cipher_.setPassphrase(pskOrNull);
-    drift_.prepare(${config.channels}, ${config.bufferSamples} * std::max(1, jitterPackets));
+    drift_.prepare(${config.channels}, ${config.bufferSamples} * (std::max)(1, jitterPackets));
     fifo_.reset();
     lastRxSequence_ = 0;
 
@@ -1140,7 +1144,7 @@ void ${targetName}AudioProcessor::prepareToPlay(double sampleRate, int samplesPe
     interleavedScratch_.assign(static_cast<size_t>(samplesPerBlock * maxChannels * 2), 0.0f);
 
     lanbridge::CodecSettings settings;
-    settings.codec = ${codecEnumValue(config.codec)};
+    settings.codec = lanbridge::${codecEnumValue(config.codec)};
     settings.sampleRate = static_cast<uint32_t>(sampleRate);
     settings.channels = static_cast<uint8_t>(juce::jmin(maxChannels, ${config.channels}));
     settings.opusBitrateBps = ${config.opusBitrateKbps * 1000};

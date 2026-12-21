@@ -29,7 +29,7 @@ void LanBridgeAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlo
     interleavedScratch_.assign(static_cast<size_t>(samplesPerBlock * maxChannels * 2), 0.0f);
 
     lanbridge::CodecSettings settings;
-    settings.codec = CodecId::PCM24;
+    settings.codec = lanbridge::CodecId::PCM24;
     settings.sampleRate = static_cast<uint32_t>(sampleRate);
     settings.channels = static_cast<uint8_t>(juce::jmin(maxChannels, 2));
     settings.opusBitrateBps = 256000;

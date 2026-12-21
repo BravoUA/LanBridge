@@ -2,6 +2,9 @@
 #include <cstring>
 
 #if defined(_WIN32)
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
   #include <winsock2.h>
   #include <ws2tcpip.h>
 #else
@@ -53,7 +56,7 @@ void UdpAudioTransport::startReceiver(const juce::String& bindHost, uint16_t por
     isSender_ = false;
     jitterPackets_ = jitterPackets;
     cipher_.setPassphrase(pskOrNull);
-    drift_.prepare(2, 64 * std::max(1, jitterPackets));
+    drift_.prepare(2, 64 * (std::max)(1, jitterPackets));
     fifo_.reset();
     lastRxSequence_ = 0;
 
