@@ -1,0 +1,6 @@
+{
+  "name": "LanBridge",
+  "description": "Студія проектування та генератор вихідного коду відкритого плагіна для Reaper (VST3/AU/CLAP) і OBS Studio для передачі Lossless-аудіо локальною мережею з мінімальною затримкою.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
