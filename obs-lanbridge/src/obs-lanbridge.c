@@ -23,7 +23,11 @@
   #endif
   #include <winsock2.h>
   #include <ws2tcpip.h>
+  #include <iphlpapi.h>
   #include <windows.h>
+  #ifdef _MSC_VER
+    #pragma comment(lib, "iphlpapi.lib")
+  #endif
   typedef int lanb_socklen_t;
   typedef int lanb_ssize_t;
   typedef SOCKET lanb_socket_t;
@@ -34,6 +38,7 @@
   #include <sys/time.h>
   #include <netinet/in.h>
   #include <arpa/inet.h>
+  #include <ifaddrs.h>
   #include <pthread.h>
   #include <unistd.h>
   typedef socklen_t lanb_socklen_t;
@@ -439,12 +444,83 @@ static void lanb_start_worker(struct lanbridge_source *ctx) {
     }
 
     if (lanb_is_multicast_ip(ctx->multicast_ip)) {
-        struct ip_mreq mreq;
-        memset(&mreq, 0, sizeof(mreq));
-        if (inet_pton(AF_INET, ctx->multicast_ip, &mreq.imr_multiaddr) == 1) {
+        struct in_addr maddr;
+        if (inet_pton(AF_INET, ctx->multicast_ip, &maddr) == 1) {
+            int joined = 0;
+            struct ip_mreq mreq;
+            memset(&mreq, 0, sizeof(mreq));
+            mreq.imr_multiaddr = maddr;
             mreq.imr_interface.s_addr = htonl(INADDR_ANY);
-            if (setsockopt(ctx->sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&mreq, sizeof(mreq)) != 0) {
+            if (setsockopt(ctx->sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&mreq, sizeof(mreq)) == 0) {
+                ++joined;
+            }
+
+#ifdef _WIN32
+            ULONG buf_len = 16384;
+            PIP_ADAPTER_ADDRESSES addrs = (PIP_ADAPTER_ADDRESSES)malloc(buf_len);
+            if (addrs) {
+                ULONG ret = GetAdaptersAddresses(
+                    AF_INET,
+                    GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                    NULL, addrs, &buf_len);
+                if (ret == ERROR_BUFFER_OVERFLOW) {
+                    free(addrs);
+                    addrs = (PIP_ADAPTER_ADDRESSES)malloc(buf_len);
+                    if (addrs) {
+                        ret = GetAdaptersAddresses(
+                            AF_INET,
+                            GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                            NULL, addrs, &buf_len);
+                    }
+                }
+                if (ret == NO_ERROR && addrs) {
+                    for (PIP_ADAPTER_ADDRESSES aa = addrs; aa != NULL; aa = aa->Next) {
+                        if (aa->OperStatus != IfOperStatusUp) continue;
+                        for (PIP_ADAPTER_UNICAST_ADDRESS ua = aa->FirstUnicastAddress; ua != NULL; ua = ua->Next) {
+                            if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) continue;
+                            struct sockaddr_in *sin = (struct sockaddr_in *)ua->Address.lpSockaddr;
+                            uint32_t hip = ntohl(sin->sin_addr.s_addr);
+                            unsigned o0 = (hip >> 24) & 0xFFu;
+                            unsigned o1 = (hip >> 16) & 0xFFu;
+                            if (o0 == 0 || o0 == 127 || o0 >= 224) continue;
+                            if (o0 == 169 && o1 == 254) continue; /* skip APIPA/link-local */
+                            memset(&mreq, 0, sizeof(mreq));
+                            mreq.imr_multiaddr = maddr;
+                            mreq.imr_interface = sin->sin_addr;
+                            if (setsockopt(ctx->sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&mreq, sizeof(mreq)) == 0) {
+                                ++joined;
+                            }
+                        }
+                    }
+                }
+                free(addrs);
+            }
+#else
+            struct ifaddrs *ifap = NULL;
+            if (getifaddrs(&ifap) == 0 && ifap) {
+                for (struct ifaddrs *ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
+                    if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+                    struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
+                    uint32_t hip = ntohl(sin->sin_addr.s_addr);
+                    unsigned o0 = (hip >> 24) & 0xFFu;
+                    unsigned o1 = (hip >> 16) & 0xFFu;
+                    if (o0 == 0 || o0 == 127 || o0 >= 224) continue;
+                    if (o0 == 169 && o1 == 254) continue; /* skip link-local */
+                    memset(&mreq, 0, sizeof(mreq));
+                    mreq.imr_multiaddr = maddr;
+                    mreq.imr_interface = sin->sin_addr;
+                    if (setsockopt(ctx->sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&mreq, sizeof(mreq)) == 0) {
+                        ++joined;
+                    }
+                }
+                freeifaddrs(ifap);
+            }
+#endif
+
+            if (joined == 0) {
                 blog(LOG_WARNING, "[obs-lanbridge] IP_ADD_MEMBERSHIP failed for %s", ctx->multicast_ip);
+            } else {
+                blog(LOG_INFO, "[obs-lanbridge] Joined multicast %s (%d join(s))", ctx->multicast_ip, joined);
             }
         }
     }
