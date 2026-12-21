@@ -13,10 +13,16 @@ export async function downloadProjectZip(config: PluginConfig): Promise<void> {
     root.file(file.path, file.content);
   }
 
+  // Also include a non-hidden copy of build.yml so browsers/explorers that hide .github don't miss it
+  const workflowFile = files.find((f) => f.path === '.github/workflows/build.yml');
+  if (workflowFile) {
+    root.file('build-workflow-COPY-TO-.github-workflows-build.yml', workflowFile.content);
+  }
+
   // Add clean .gitignore for CMake build folders
   root.file(
     '.gitignore',
-    `build/\ndist/\nartifacts/\n*.user\n.DS_Store\n.vscode/\n`
+    `build/\ndist/\nartifacts/\nrelease-zips/\n*.user\n.DS_Store\n.vscode/\n`
   );
 
   // Add license file matching user's choice

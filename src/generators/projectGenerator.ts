@@ -164,38 +164,28 @@ if(WIN32)
 endif()
 
 # Optional native OBS Studio input source plugin
+# Only built when precompiled libobs CMake package (headers + .lib/.so/.dylib) is available
 if(BUILD_OBS_PLUGIN)
-    if(DEFINED OBS_SDK_DIR AND EXISTS "\${OBS_SDK_DIR}/libobs/obs-module.h")
-        set(OBS_FOUND TRUE)
+    find_package(libobs QUIET)
+    if(libobs_FOUND)
         add_library(obs-${targetName.toLowerCase()} MODULE
             Source/ObsBridge/obs-lanbridge.c
         )
-        target_include_directories(obs-${targetName.toLowerCase()} PRIVATE "\${OBS_SDK_DIR}" "\${OBS_SDK_DIR}/libobs")
         target_compile_definitions(obs-${targetName.toLowerCase()} PRIVATE
             $<$<BOOL:\${ENABLE_OPUS}>:LANBRIDGE_HAS_OPUS=1>
             $<$<BOOL:\${ENABLE_FLAC}>:LANBRIDGE_HAS_FLAC=1>
         )
         target_link_libraries(obs-${targetName.toLowerCase()} PRIVATE
+            OBS::libobs
             $<$<BOOL:\${ENABLE_OPUS}>:opus>
             $<$<BOOL:\${ENABLE_FLAC}>:FLAC>
         )
-    else()
-        find_package(libobs QUIET)
-        if(libobs_FOUND)
-            add_library(obs-${targetName.toLowerCase()} MODULE
-                Source/ObsBridge/obs-lanbridge.c
-            )
-            target_link_libraries(obs-${targetName.toLowerCase()} PRIVATE
-                OBS::libobs
-                $<$<BOOL:\${ENABLE_OPUS}>:opus>
-                $<$<BOOL:\${ENABLE_FLAC}>:FLAC>
-            )
-        else()
-            message(STATUS "libobs not found; pass -DOBS_SDK_DIR=<path> or enable autoDownloadObsSdk.")
+        if(WIN32)
+            target_link_libraries(obs-${targetName.toLowerCase()} PRIVATE ws2_32)
         endif()
-    endif()
-    if(TARGET obs-${targetName.toLowerCase()} AND WIN32)
-        target_link_libraries(obs-${targetName.toLowerCase()} PRIVATE ws2_32)
+        message(STATUS "Building native OBS plugin target: obs-${targetName.toLowerCase()}")
+    else()
+        message(STATUS "Precompiled libobs package not found; VST3/AU/CLAP/Standalone will build without obs-${targetName.toLowerCase()}.")
     endif()
 endif()
 `;
@@ -1608,31 +1598,20 @@ bool obs_module_load(void) {
             extra_flags: "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"`);
   }
   if (config.platforms.linux) {
-    enabledOsEntries.push(`          - os: ubuntu-22.04
+    enabledOsEntries.push(`          - os: ubuntu-24.04
             artifact: ${targetName}-Linux-x64
             generator: "Ninja"
             extra_flags: ""`);
   }
 
-  const obsSdkStep = config.autoDownloadObsSdk
-    ? `
-      - name: Fetch OBS Studio headers (libobs SDK)
-        if: \${{ ${config.formats.obsSource ? 'true' : 'false'} }}
-        shell: bash
-        run: |
-          git clone --depth 1 --branch 30.2.3 https://github.com/obsproject/obs-studio.git obs-sdk
-          echo "OBS_SDK_DIR=\${{ github.workspace }}/obs-sdk" >> $GITHUB_ENV
-`
-    : '';
-
   const githubWorkflow = `name: Build ${config.pluginName} (Cross-Platform)
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
     tags: [ "v*" ]
   pull_request:
-    branches: [ main ]
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
@@ -1657,8 +1636,9 @@ ${enabledOsEntries.join('\n')}
             ninja-build libasound2-dev libjack-jackd2-dev \\
             libpipewire-0.3-dev libfreetype6-dev libx11-dev \\
             libxrandr-dev libxinerama-dev libxcursor-dev \\
-            libwebkit2gtk-4.1-dev libcurl4-openssl-dev libobs-dev
-${obsSdkStep}
+            libwebkit2gtk-4.1-dev libcurl4-openssl-dev pkg-config
+          ${config.formats.obsSource && config.autoDownloadObsSdk ? 'sudo apt-get install -y libobs-dev || true' : ''}
+
       - name: Configure CMake
         run: |
           cmake -B build -G "\${{ matrix.generator }}" \\
@@ -1667,7 +1647,6 @@ ${obsSdkStep}
             -DENABLE_DISCOVERY=${config.enableDiscovery ? 'ON' : 'OFF'} \\
             -DENABLE_ASRC=${config.enableDriftAsrc ? 'ON' : 'OFF'} \\
             -DENABLE_ENCRYPTION=${config.enableEncryption ? 'ON' : 'OFF'} \\
-            \${{ env.OBS_SDK_DIR != '' && format('-DOBS_SDK_DIR={0}', env.OBS_SDK_DIR) || '' }} \\
             \${{ matrix.extra_flags }}
 
       - name: Build targets
@@ -1677,17 +1656,26 @@ ${obsSdkStep}
         shell: bash
         run: |
           mkdir -p dist
-          find build/${targetName}_artefacts -maxdepth 3 \\
-            \\( -name "*.vst3" -o -name "*.component" -o -name "*.clap" -o -name "*.exe" -o -name "${targetName}" \\) \\
-            -exec cp -R {} dist/ \\;
-          find build -maxdepth 2 \\( -name "obs-*.so" -o -name "obs-*.dll" -o -name "obs-*.dylib" \\) -exec cp {} dist/ \\;
+          echo "=== Scanning build output ==="
+          find build -maxdepth 6 \\( -name "*.vst3" -o -name "*.component" -o -name "*.clap" -o -name "*.app" -o -name "${targetName}.exe" -o -name "obs-*.so" -o -name "obs-*.dll" -o -name "obs-*.dylib" \\) -print
+          find build -maxdepth 6 -name "*.vst3" -exec cp -R {} dist/ \\;
+          find build -maxdepth 6 -name "*.component" -exec cp -R {} dist/ \\;
+          find build -maxdepth 6 -name "*.clap" -exec cp -R {} dist/ \\;
+          find build -maxdepth 6 -name "*.app" -exec cp -R {} dist/ \\;
+          find build -maxdepth 6 -type f -name "${targetName}.exe" -exec cp {} dist/ \\;
+          find build -maxdepth 6 -type f -name "${targetName}" -executable -exec cp {} dist/ \\; || true
+          find build -maxdepth 4 -type f \\( -name "obs-*.so" -o -name "obs-*.dll" -o -name "obs-*.dylib" \\) -exec cp {} dist/ \\;
+          echo "=== Packaged dist/ ==="
           ls -la dist/
+          test -n "$(ls -A dist)" || (echo "No plugin binaries found in dist/" && exit 1)
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: \${{ matrix.artifact }}
           path: dist/
+          if-no-files-found: warn
+          retention-days: 30
 
   release:
     needs: build
@@ -1701,11 +1689,21 @@ ${obsSdkStep}
         with:
           path: artifacts/
 
+      - name: Zip artifacts per platform
+        shell: bash
+        run: |
+          mkdir -p release-zips
+          for dir in artifacts/*/; do
+            name=$(basename "$dir")
+            (cd "$dir" && zip -r "../../release-zips/\${name}.zip" .)
+          done
+          ls -la release-zips/
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: artifacts/**/*
+          files: release-zips/*.zip
 `;
 
   const virtualDriverGuide = `# Віртуальний мікрофон / Line-In для OBS Studio
