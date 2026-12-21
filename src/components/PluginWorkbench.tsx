@@ -1,4 +1,4 @@
-import { Volume2, VolumeX, Mic, Radio, Waves } from 'lucide-react';
+import { Volume2, VolumeX, Mic, Radio, Waves, ShieldCheck, AlertTriangle, CheckCircle2 } from 'lucide-react';
 import {
   BufferSamples,
   ChannelCount,
@@ -7,6 +7,7 @@ import {
   PluginConfig,
   SampleRate,
   StreamMetrics,
+  STUDIO_PRESETS,
   TransportMode,
 } from '../types/pluginConfig';
 import { MeterSnapshot, SignalSource } from '../hooks/useStudioAudio';
@@ -16,6 +17,7 @@ interface PluginWorkbenchProps {
   config: PluginConfig;
   metrics: StreamMetrics;
   onChange: <K extends keyof PluginConfig>(key: K, value: PluginConfig[K]) => void;
+  onApplyPreset: (patch: Partial<PluginConfig>) => void;
   audioSource: SignalSource;
   onSelectSource: (src: SignalSource) => void;
   monitorOutput: boolean;
@@ -32,6 +34,7 @@ export function PluginWorkbench({
   config,
   metrics,
   onChange,
+  onApplyPreset,
   audioSource,
   onSelectSource,
   monitorOutput,
@@ -56,17 +59,42 @@ export function PluginWorkbench({
               Аудіоміст для Reaper Master та OBS Studio
             </h1>
             <p className="text-[15px] leading-relaxed text-[#9aa3b2]">
-              Налаштуйте кодек, буфер і мережевий транспорт у реальному часі. Усі параметри одразу
-              переносяться у вихідний код C++/JUCE, нативний плагін OBS та GitHub Actions.
+              Налаштуйте кодек, захист від втрати пакетів, компенсацію дрейфу частот і мережевий
+              транспорт. Усі параметри одразу переносяться у C++/JUCE, плагін OBS та GitHub Actions.
             </p>
           </div>
           <div className="flex items-center gap-2 text-xs text-[#9aa3b2] whitespace-nowrap shrink-0">
             <span>VST3 · AU · CLAP</span>
             <span aria-hidden="true">·</span>
-            <span>Windows, macOS, Linux</span>
+            <span>ASRC · FEC · LAN Discovery</span>
             <span aria-hidden="true">·</span>
             <span>{config.license}</span>
           </div>
+        </div>
+
+        {/* One-Click Scenario Presets */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          {STUDIO_PRESETS.map((preset) => {
+            const isMatch =
+              config.codec === preset.patch.codec &&
+              config.bufferSamples === preset.patch.bufferSamples &&
+              config.channels === preset.patch.channels;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                onClick={() => onApplyPreset(preset.patch)}
+                className={`text-left px-4 py-3 rounded-xl border transition-colors cursor-pointer ${
+                  isMatch
+                    ? 'bg-[#e5a93b]/12 border-[#e5a93b] text-[#e6e9ef]'
+                    : 'bg-[#171a21] border-[#262b36] text-[#9aa3b2] hover:border-[#343b49] hover:text-[#e6e9ef]'
+                }`}
+              >
+                <div className="text-sm font-semibold text-[#e6e9ef]">{preset.label}</div>
+                <div className="text-xs text-[#9aa3b2] mt-0.5 tabular-nums">{preset.detail}</div>
+              </button>
+            );
+          })}
         </div>
 
         {/* 4-column flat hairline metrics strip */}
@@ -74,7 +102,8 @@ export function PluginWorkbench({
           <div className="p-5 space-y-1">
             <div className="text-xs font-medium text-[#9aa3b2]">Орієнтовна затримка</div>
             <div className="font-mono text-2xl font-semibold tabular-nums text-[#e6e9ef]">
-              {metrics.totalLatencyMs.toFixed(2)} <span className="text-sm font-normal text-[#9aa3b2]">мс</span>
+              {metrics.totalLatencyMs.toFixed(2)}{' '}
+              <span className="text-sm font-normal text-[#9aa3b2]">мс</span>
             </div>
             <div className="text-xs text-[#6c7587] tabular-nums">
               Буфер {metrics.bufferLatencyMs.toFixed(2)} мс · Jitter {metrics.jitterLatencyMs.toFixed(2)} мс
@@ -84,19 +113,24 @@ export function PluginWorkbench({
           <div className="p-5 space-y-1">
             <div className="text-xs font-medium text-[#9aa3b2]">Смуга в локальній мережі</div>
             <div className="font-mono text-2xl font-semibold tabular-nums text-[#e6e9ef]">
-              {(metrics.wireKbps / 1000).toFixed(2)} <span className="text-sm font-normal text-[#9aa3b2]">Мбіт/с</span>
+              {(metrics.wireKbps / 1000).toFixed(2)}{' '}
+              <span className="text-sm font-normal text-[#9aa3b2]">Мбіт/с</span>
             </div>
             <div className="text-xs text-[#6c7587] tabular-nums">
-              {Math.round(metrics.wireKbps)} кбіт/с · {metrics.megabytesPerMinute.toFixed(1)} МБ/хв
+              {Math.round(metrics.wireKbps)} кбіт/с
+              {metrics.fecOverheadKbps > 0 ? ` (+${Math.round(metrics.fecOverheadKbps)} FEC)` : ''}
             </div>
           </div>
 
           <div className="p-5 space-y-1">
             <div className="text-xs font-medium text-[#9aa3b2]">Розмір UDP-пакета</div>
             <div className="font-mono text-2xl font-semibold tabular-nums text-[#e6e9ef]">
-              {metrics.bytesPerPacket} <span className="text-sm font-normal text-[#9aa3b2]">байт</span>
+              {metrics.bytesPerPacket}{' '}
+              <span className="text-sm font-normal text-[#9aa3b2]">байт</span>
             </div>
-            <div className={`text-xs tabular-nums ${metrics.mtuSafe ? 'text-[#22c55e]' : 'text-[#ef4444]'}`}>
+            <div
+              className={`text-xs tabular-nums ${metrics.mtuSafe ? 'text-[#22c55e]' : 'text-[#ef4444]'}`}
+            >
               {metrics.mtuSafe ? 'Без фрагментації (MTU 1500)' : 'Перевищено ліміт MTU (1472 Б)'}
             </div>
           </div>
@@ -104,10 +138,12 @@ export function PluginWorkbench({
           <div className="p-5 space-y-1">
             <div className="text-xs font-medium text-[#9aa3b2]">Оцінка навантаження CPU</div>
             <div className="font-mono text-2xl font-semibold tabular-nums text-[#e6e9ef]">
-              {metrics.estimatedCpuPercent.toFixed(2)}<span className="text-sm font-normal text-[#9aa3b2]">%</span>
+              {metrics.estimatedCpuPercent.toFixed(2)}
+              <span className="text-sm font-normal text-[#9aa3b2]">%</span>
             </div>
             <div className="text-xs text-[#6c7587] tabular-nums">
-              {Math.round(metrics.packetsPerSecond)} пакетів/с · 1 ядро
+              {Math.round(metrics.packetsPerSecond)} пак./с · втрати{' '}
+              {metrics.effectiveDropRatePct.toFixed(2)}%
             </div>
           </div>
         </div>
@@ -115,179 +151,276 @@ export function PluginWorkbench({
 
       {/* Main Split: Live Plugin Preview + Controls */}
       <section className="grid grid-cols-1 xl:grid-cols-12 gap-8 items-start">
-        {/* Left: Interactive Hardware-Style Plugin Preview (7 cols) */}
-        <div className="xl:col-span-7 bg-[#171a21] border border-[#262b36] rounded-xl p-6 space-y-5">
-          {/* Plugin Header Row */}
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <div className="flex items-center gap-3">
-                <h2 className="text-lg font-semibold tracking-tight text-[#e6e9ef]">
-                  {config.pluginName}
-                </h2>
-                <span className="text-xs text-[#9aa3b2]">
-                  {config.streamName} · {config.targetHost}:{config.port}
-                </span>
+        {/* Left: Interactive Hardware-Style Plugin Preview + Wi-Fi Simulator (7 cols) */}
+        <div className="xl:col-span-7 space-y-6">
+          <div className="bg-[#171a21] border border-[#262b36] rounded-xl p-6 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <div className="flex items-center gap-3">
+                  <h2 className="text-lg font-semibold tracking-tight text-[#e6e9ef]">
+                    {config.pluginName}
+                  </h2>
+                  <span className="text-xs text-[#9aa3b2]">
+                    {config.streamName} · {config.targetHost}:{config.port}
+                  </span>
+                </div>
+                <p className="text-xs text-[#6c7587] mt-0.5">
+                  {config.role === 'tx'
+                    ? 'Режим передавача: встановлюється у Reaper Master → FX'
+                    : 'Режим приймача: спрямовує аудіо в OBS або віртуальний мікрофон'}
+                </p>
               </div>
-              <p className="text-xs text-[#6c7587] mt-0.5">
-                {config.role === 'tx'
-                  ? 'Режим передавача: встановлюється у Reaper Master → FX'
-                  : 'Режим приймача: спрямовує аудіо в OBS або віртуальний мікрофон'}
-              </p>
-            </div>
 
-            {/* Functional TX / RX segmented switch */}
-            <div className="flex items-center p-1 bg-[#0f1115] rounded-lg border border-[#262b36]">
-              <button
-                type="button"
-                onClick={() => onChange('role', 'tx')}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  config.role === 'tx'
-                    ? 'bg-[#e5a93b] text-[#0f1115]'
-                    : 'text-[#9aa3b2] hover:text-[#e6e9ef]'
-                }`}
-              >
-                TX Передавач
-              </button>
-              <button
-                type="button"
-                onClick={() => onChange('role', 'rx')}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  config.role === 'rx'
-                    ? 'bg-[#e5a93b] text-[#0f1115]'
-                    : 'text-[#9aa3b2] hover:text-[#e6e9ef]'
-                }`}
-              >
-                RX Приймач
-              </button>
-            </div>
-          </div>
-
-          {/* Live Stereo Meter + Oscilloscope */}
-          <PluginMeterCanvas
-            sampleMeters={sampleMeters}
-            muted={config.mute}
-            codecLabel={`${activeSpec.shortName} · ${(config.sampleRate / 1000).toFixed(1)} kHz · ${config.channels}ch`}
-          />
-
-          {/* Gain Trim + Mute + Signal Generator */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-1">
-            <div className="space-y-3">
-              <div className="flex items-center justify-between text-xs">
-                <label htmlFor="gain-trim" className="font-medium text-[#9aa3b2]">
-                  Підсилення шини (Trim)
-                </label>
-                <span className="font-mono tabular-nums text-[#e6e9ef]">
-                  {config.gainDb > 0 ? '+' : ''}
-                  {config.gainDb.toFixed(1)} dB
-                </span>
-              </div>
-              <input
-                id="gain-trim"
-                type="range"
-                min={-24}
-                max={12}
-                step={0.5}
-                value={config.gainDb}
-                onChange={(e) => onChange('gainDb', Number(e.target.value))}
-                className="studio-slider"
-              />
-              <div className="flex items-center gap-2 pt-1">
+              <div className="flex items-center p-1 bg-[#0f1115] rounded-lg border border-[#262b36]">
                 <button
                   type="button"
-                  onClick={() => onChange('mute', !config.mute)}
-                  className={`flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
-                    config.mute
-                      ? 'bg-[#ef4444]/15 border-[#ef4444]/60 text-[#fca5a5]'
-                      : 'bg-[#12141a] border-[#262b36] text-[#e6e9ef] hover:border-[#343b49]'
+                  onClick={() => onChange('role', 'tx')}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    config.role === 'tx'
+                      ? 'bg-[#e5a93b] text-[#0f1115]'
+                      : 'text-[#9aa3b2] hover:text-[#e6e9ef]'
                   }`}
                 >
-                  {config.mute ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
-                  {config.mute ? 'Потік вимкнено' : 'Приглушити'}
+                  TX Передавач
                 </button>
                 <button
                   type="button"
-                  onClick={onToggleMonitor}
-                  className={`px-3.5 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
-                    monitorOutput
-                      ? 'bg-[#e5a93b]/15 border-[#e5a93b]/60 text-[#f8dfb0]'
-                      : 'bg-[#12141a] border-[#262b36] text-[#9aa3b2] hover:text-[#e6e9ef]'
+                  onClick={() => onChange('role', 'rx')}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    config.role === 'rx'
+                      ? 'bg-[#e5a93b] text-[#0f1115]'
+                      : 'text-[#9aa3b2] hover:text-[#e6e9ef]'
                   }`}
                 >
-                  {monitorOutput ? 'Звук у динаміках: Увімк.' : 'Слухати тест'}
+                  RX Приймач
                 </button>
               </div>
             </div>
 
-            <div className="space-y-3">
-              <div className="text-xs font-medium text-[#9aa3b2]">Тестовий сигнал для індикаторів</div>
-              <div className="grid grid-cols-2 gap-2">
-                {(
-                  [
-                    { id: 'synth', label: 'Студійний акорд', icon: Waves },
-                    { id: 'tone', label: 'Тон 1 кГц', icon: Radio },
-                    { id: 'mic', label: 'Мікрофон ПК', icon: Mic },
-                    { id: 'off', label: 'Тиша', icon: VolumeX },
-                  ] as const
-                ).map(({ id, label, icon: Icon }) => (
+            <PluginMeterCanvas
+              sampleMeters={sampleMeters}
+              muted={config.mute}
+              codecLabel={`${activeSpec.shortName} · ${(config.sampleRate / 1000).toFixed(1)} kHz · ${config.channels}ch`}
+            />
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-1">
+              <div className="space-y-3">
+                <div className="flex items-center justify-between text-xs">
+                  <label htmlFor="gain-trim" className="font-medium text-[#9aa3b2]">
+                    Підсилення шини (Trim)
+                  </label>
+                  <span className="font-mono tabular-nums text-[#e6e9ef]">
+                    {config.gainDb > 0 ? '+' : ''}
+                    {config.gainDb.toFixed(1)} dB
+                  </span>
+                </div>
+                <input
+                  id="gain-trim"
+                  type="range"
+                  min={-24}
+                  max={12}
+                  step={0.5}
+                  value={config.gainDb}
+                  onChange={(e) => onChange('gainDb', Number(e.target.value))}
+                  className="studio-slider"
+                />
+                <div className="flex items-center gap-2 pt-1">
                   <button
-                    key={id}
                     type="button"
-                    onClick={() => onSelectSource(id)}
-                    className={`flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
-                      audioSource === id
-                        ? 'bg-[#e5a93b]/15 border-[#e5a93b] text-[#e6e9ef]'
+                    onClick={() => onChange('mute', !config.mute)}
+                    className={`flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+                      config.mute
+                        ? 'bg-[#ef4444]/15 border-[#ef4444]/60 text-[#fca5a5]'
+                        : 'bg-[#12141a] border-[#262b36] text-[#e6e9ef] hover:border-[#343b49]'
+                    }`}
+                  >
+                    {config.mute ? (
+                      <VolumeX className="w-3.5 h-3.5" />
+                    ) : (
+                      <Volume2 className="w-3.5 h-3.5" />
+                    )}
+                    {config.mute ? 'Потік вимкнено' : 'Приглушити'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onToggleMonitor}
+                    className={`px-3.5 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+                      monitorOutput
+                        ? 'bg-[#e5a93b]/15 border-[#e5a93b]/60 text-[#f8dfb0]'
                         : 'bg-[#12141a] border-[#262b36] text-[#9aa3b2] hover:text-[#e6e9ef]'
                     }`}
                   >
-                    <Icon className="w-3.5 h-3.5 shrink-0" />
-                    {label}
+                    {monitorOutput ? 'Звук у динаміках: Увімк.' : 'Слухати тест'}
                   </button>
-                ))}
+                </div>
               </div>
-              {audioError && <p className="text-xs text-[#fca5a5]">{audioError}</p>}
+
+              <div className="space-y-3">
+                <div className="text-xs font-medium text-[#9aa3b2]">
+                  Тестовий сигнал для індикаторів
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {(
+                    [
+                      { id: 'synth', label: 'Студійний акорд', icon: Waves },
+                      { id: 'tone', label: 'Тон 1 кГц', icon: Radio },
+                      { id: 'mic', label: 'Мікрофон ПК', icon: Mic },
+                      { id: 'off', label: 'Тиша', icon: VolumeX },
+                    ] as const
+                  ).map(({ id, label, icon: Icon }) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => onSelectSource(id)}
+                      className={`flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+                        audioSource === id
+                          ? 'bg-[#e5a93b]/15 border-[#e5a93b] text-[#e6e9ef]'
+                          : 'bg-[#12141a] border-[#262b36] text-[#9aa3b2] hover:text-[#e6e9ef]'
+                      }`}
+                    >
+                      <Icon className="w-3.5 h-3.5 shrink-0" />
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                {audioError && <p className="text-xs text-[#fca5a5]">{audioError}</p>}
+              </div>
+            </div>
+
+            {/* Latency Budget Stacked Bar */}
+            <div className="pt-4 border-t border-[#262b36] space-y-3">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium text-[#e6e9ef]">Структура повної затримки</span>
+                <span className="font-mono tabular-nums text-[#e5a93b]">
+                  {metrics.totalLatencyMs.toFixed(2)} мс
+                </span>
+              </div>
+              <div className="h-2.5 w-full rounded-full overflow-hidden flex bg-[#0f1115]">
+                <div
+                  style={{ width: `${segBuffer}%` }}
+                  className="bg-[#e5a93b] h-full transition-all duration-200"
+                />
+                <div
+                  style={{ width: `${segCodec}%` }}
+                  className="bg-[#60a5fa] h-full transition-all duration-200"
+                />
+                <div
+                  style={{ width: `${segNet}%` }}
+                  className="bg-[#22c55e] h-full transition-all duration-200"
+                />
+                <div
+                  style={{ width: `${segJitter}%` }}
+                  className="bg-[#94a3b8] h-full transition-all duration-200"
+                />
+              </div>
+              <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-[#9aa3b2] tabular-nums">
+                <span>Буфер: {metrics.bufferLatencyMs.toFixed(2)} мс</span>
+                <span>Кодек: {metrics.codecLatencyMs.toFixed(2)} мс</span>
+                <span>LAN: {metrics.networkLatencyMs.toFixed(2)} мс</span>
+                <span>
+                  Jitter ({config.jitterPackets} пак.): {metrics.jitterLatencyMs.toFixed(2)} мс
+                </span>
+              </div>
             </div>
           </div>
 
-          {/* Latency Budget Stacked Bar */}
-          <div className="pt-4 border-t border-[#262b36] space-y-3">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium text-[#e6e9ef]">Структура повної затримки</span>
-              <span className="font-mono tabular-nums text-[#e5a93b]">
-                {metrics.totalLatencyMs.toFixed(2)} мс
-              </span>
+          {/* Wi-Fi Stress Simulator */}
+          <div className="bg-[#171a21] border border-[#262b36] rounded-xl p-6 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-base font-semibold text-[#e6e9ef]">
+                  Симулятор стабільності мережі (Wi-Fi / VPN)
+                </h3>
+                <p className="text-xs text-[#9aa3b2] mt-0.5">
+                  Перевірте, як буфер Jitter та FEC захищають аудіо при втраті пакетів.
+                </p>
+              </div>
+              <div className="text-xs font-mono tabular-nums text-[#e6e9ef]">
+                Відчутні обриви:{' '}
+                <span
+                  className={
+                    metrics.effectiveDropRatePct > 0.5 ? 'text-[#ef4444]' : 'text-[#22c55e]'
+                  }
+                >
+                  {metrics.effectiveDropRatePct.toFixed(2)}%
+                </span>
+              </div>
             </div>
-            <div className="h-2.5 w-full rounded-full overflow-hidden flex bg-[#0f1115]">
-              <div
-                style={{ width: `${segBuffer}%` }}
-                className="bg-[#e5a93b] h-full transition-all duration-200"
-                title={`Буфер Reaper: ${metrics.bufferLatencyMs.toFixed(2)} мс`}
-              />
-              <div
-                style={{ width: `${segCodec}%` }}
-                className="bg-[#60a5fa] h-full transition-all duration-200"
-                title={`Кодек: ${metrics.codecLatencyMs.toFixed(2)} мс`}
-              />
-              <div
-                style={{ width: `${segNet}%` }}
-                className="bg-[#22c55e] h-full transition-all duration-200"
-                title={`Локальна мережа: ${metrics.networkLatencyMs.toFixed(2)} мс`}
-              />
-              <div
-                style={{ width: `${segJitter}%` }}
-                className="bg-[#94a3b8] h-full transition-all duration-200"
-                title={`Jitter-буфер: ${metrics.jitterLatencyMs.toFixed(2)} мс`}
-              />
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <label htmlFor="sim-loss" className="text-[#9aa3b2]">
+                    Втрата пакетів у каналі
+                  </label>
+                  <span className="font-mono tabular-nums text-[#e6e9ef]">
+                    {config.simPacketLossPct.toFixed(1)}%
+                  </span>
+                </div>
+                <input
+                  id="sim-loss"
+                  type="range"
+                  min={0}
+                  max={5}
+                  step={0.5}
+                  value={config.simPacketLossPct}
+                  onChange={(e) => onChange('simPacketLossPct', Number(e.target.value))}
+                  className="studio-slider"
+                />
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <label htmlFor="sim-jitter" className="text-[#9aa3b2]">
+                    Штучний Jitter затримок
+                  </label>
+                  <span className="font-mono tabular-nums text-[#e6e9ef]">
+                    {config.simJitterMs.toFixed(1)} мс
+                  </span>
+                </div>
+                <input
+                  id="sim-jitter"
+                  type="range"
+                  min={0}
+                  max={10}
+                  step={0.5}
+                  value={config.simJitterMs}
+                  onChange={(e) => onChange('simJitterMs', Number(e.target.value))}
+                  className="studio-slider"
+                />
+              </div>
             </div>
-            <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-[#9aa3b2] tabular-nums">
-              <span>Буфер: {metrics.bufferLatencyMs.toFixed(2)} мс</span>
-              <span>Кодек: {metrics.codecLatencyMs.toFixed(2)} мс</span>
-              <span>LAN: {metrics.networkLatencyMs.toFixed(2)} мс</span>
-              <span>Jitter ({config.jitterPackets} пак.): {metrics.jitterLatencyMs.toFixed(2)} мс</span>
+
+            {/* Live Diagnostics list */}
+            <div className="pt-4 border-t border-[#262b36] space-y-2.5">
+              <div className="text-xs font-medium text-[#9aa3b2]">
+                Діагностика параметрів і CMake-збірки
+              </div>
+              <div className="space-y-2">
+                {metrics.diagnostics.map((d) => (
+                  <div
+                    key={d.id}
+                    className="flex items-start gap-2.5 text-xs leading-relaxed"
+                  >
+                    {d.severity === 'ok' ? (
+                      <CheckCircle2 className="w-4 h-4 text-[#22c55e] shrink-0 mt-0.5" />
+                    ) : d.severity === 'warn' ? (
+                      <AlertTriangle className="w-4 h-4 text-[#e5a93b] shrink-0 mt-0.5" />
+                    ) : (
+                      <AlertTriangle className="w-4 h-4 text-[#ef4444] shrink-0 mt-0.5" />
+                    )}
+                    <div>
+                      <span className="font-medium text-[#e6e9ef]">{d.title}. </span>
+                      <span className="text-[#9aa3b2]">{d.detail}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
             </div>
           </div>
         </div>
 
-        {/* Right: DSP & Network Parameters (5 cols) */}
+        {/* Right: DSP, Network & Reliability Parameters (5 cols) */}
         <div className="xl:col-span-5 bg-[#171a21] border border-[#262b36] rounded-xl p-6 space-y-6">
           <div className="space-y-3">
             <h2 className="text-base font-semibold text-[#e6e9ef]">Кодек і стиснення</h2>
@@ -346,7 +479,9 @@ export function PluginWorkbench({
                 <label htmlFor="flac-lvl" className="font-medium text-[#9aa3b2]">
                   Рівень стиснення FLAC (нижче = менше CPU)
                 </label>
-                <span className="font-mono tabular-nums text-[#e6e9ef]">Рівень {config.flacLevel}</span>
+                <span className="font-mono tabular-nums text-[#e6e9ef]">
+                  Рівень {config.flacLevel}
+                </span>
               </div>
               <input
                 id="flac-lvl"
@@ -383,7 +518,9 @@ export function PluginWorkbench({
             </div>
 
             <div className="space-y-2">
-              <div className="text-xs font-medium text-[#9aa3b2]">Розмір буфера / пакета (семпли)</div>
+              <div className="text-xs font-medium text-[#9aa3b2]">
+                Розмір буфера / пакета (семпли)
+              </div>
               <div className="grid grid-cols-5 gap-1.5">
                 {BUFFER_SIZES.map((bs) => (
                   <button
@@ -503,21 +640,89 @@ export function PluginWorkbench({
                   min={1024}
                   max={65535}
                   value={config.port}
-                  onChange={(e) => onChange('port', Math.max(1024, Math.min(65535, Number(e.target.value) || 49160)))}
+                  onChange={(e) =>
+                    onChange(
+                      'port',
+                      Math.max(1024, Math.min(65535, Number(e.target.value) || 49160))
+                    )
+                  }
                   className="w-full px-3 py-2 text-xs font-mono tabular-nums bg-[#0f1115] border border-[#262b36] rounded-lg text-[#e6e9ef] focus:border-[#e5a93b] focus:outline-none"
                 />
               </div>
             </div>
 
-            <label className="flex items-center justify-between gap-3 text-xs text-[#9aa3b2] cursor-pointer pt-1">
-              <span>Пріоритет пакетів DSCP EF (QoS для роутера)</span>
-              <input
-                type="checkbox"
-                checked={config.dscpQoS}
-                onChange={(e) => onChange('dscpQoS', e.target.checked)}
-                className="accent-[#e5a93b] w-4 h-4 rounded cursor-pointer"
-              />
-            </label>
+            {/* Reliability & Security Modules */}
+            <div className="pt-3 border-t border-[#262b36] space-y-3">
+              <div className="flex items-center gap-2 text-xs font-semibold text-[#e6e9ef]">
+                <ShieldCheck className="w-3.5 h-3.5 text-[#e5a93b]" />
+                Надійність і захист потоку
+              </div>
+
+              <label className="flex items-center justify-between gap-3 text-xs text-[#c7cdd8] cursor-pointer">
+                <span>Автовиявлення потоків у LAN (UDP beacon)</span>
+                <input
+                  type="checkbox"
+                  checked={config.enableDiscovery}
+                  onChange={(e) => onChange('enableDiscovery', e.target.checked)}
+                  className="accent-[#e5a93b] w-4 h-4 rounded cursor-pointer"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-3 text-xs text-[#c7cdd8] cursor-pointer">
+                <span>Компенсація дрейфу частот (ASRC)</span>
+                <input
+                  type="checkbox"
+                  checked={config.enableDriftAsrc}
+                  onChange={(e) => onChange('enableDriftAsrc', e.target.checked)}
+                  className="accent-[#e5a93b] w-4 h-4 rounded cursor-pointer"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-3 text-xs text-[#c7cdd8] cursor-pointer">
+                <span>Відновлення пакетів (FEC / Opus PLC)</span>
+                <input
+                  type="checkbox"
+                  checked={config.enableFec}
+                  onChange={(e) => onChange('enableFec', e.target.checked)}
+                  className="accent-[#e5a93b] w-4 h-4 rounded cursor-pointer"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-3 text-xs text-[#c7cdd8] cursor-pointer">
+                <span>Пріоритет пакетів DSCP EF (QoS)</span>
+                <input
+                  type="checkbox"
+                  checked={config.dscpQoS}
+                  onChange={(e) => onChange('dscpQoS', e.target.checked)}
+                  className="accent-[#e5a93b] w-4 h-4 rounded cursor-pointer"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-3 text-xs text-[#c7cdd8] cursor-pointer">
+                <span>Опційне PSK-шифрування потоку</span>
+                <input
+                  type="checkbox"
+                  checked={config.enableEncryption}
+                  onChange={(e) => onChange('enableEncryption', e.target.checked)}
+                  className="accent-[#e5a93b] w-4 h-4 rounded cursor-pointer"
+                />
+              </label>
+
+              {config.enableEncryption && (
+                <div className="space-y-1 pt-1">
+                  <label htmlFor="psk-input" className="text-xs text-[#9aa3b2]">
+                    Спільний ключ (PSK, мін. 8 символів)
+                  </label>
+                  <input
+                    id="psk-input"
+                    type="text"
+                    value={config.encryptionKey}
+                    onChange={(e) => onChange('encryptionKey', e.target.value)}
+                    className="w-full px-3 py-2 text-xs font-mono bg-[#0f1115] border border-[#262b36] rounded-lg text-[#e6e9ef] focus:border-[#e5a93b] focus:outline-none"
+                  />
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </section>
@@ -559,7 +764,9 @@ export function PluginWorkbench({
                     key={id}
                     onClick={() => onChange('codec', id)}
                     className={`cursor-pointer transition-colors ${
-                      isSelected ? 'bg-[#e5a93b]/8 text-[#e6e9ef]' : 'hover:bg-[#1e222b] text-[#c7cdd8]'
+                      isSelected
+                        ? 'bg-[#e5a93b]/8 text-[#e6e9ef]'
+                        : 'hover:bg-[#1e222b] text-[#c7cdd8]'
                     }`}
                   >
                     <td className="py-3.5 px-4 font-semibold whitespace-nowrap">{s.name}</td>

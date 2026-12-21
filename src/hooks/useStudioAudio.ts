@@ -9,8 +9,11 @@ export interface MeterSnapshot {
   rmsR: number;
   dbL: number;
   dbR: number;
+  lufsShortTerm: number;
+  correlation: number;
   clipL: boolean;
   clipR: boolean;
+  packetDropped: boolean;
   waveform: Float32Array;
 }
 
@@ -19,7 +22,11 @@ function linearToDb(value: number): number {
   return Math.max(-60, Math.min(6, 20 * Math.log10(value)));
 }
 
-export function useStudioAudio(gainDb: number, mute: boolean) {
+export function useStudioAudio(
+  gainDb: number,
+  mute: boolean,
+  effectiveDropRatePct: number
+) {
   const [source, setSource] = useState<SignalSource>('synth');
   const [isAudioStarted, setIsAudioStarted] = useState(false);
   const [audioError, setAudioError] = useState<string | null>(null);
@@ -35,6 +42,8 @@ export function useStudioAudio(gainDb: number, mute: boolean) {
   const timeBufLRef = useRef<Float32Array<ArrayBuffer>>(new Float32Array(new ArrayBuffer(512 * 4)));
   const timeBufRRef = useRef<Float32Array<ArrayBuffer>>(new Float32Array(new ArrayBuffer(512 * 4)));
   const simPhaseRef = useRef(0);
+  const dropHoldRef = useRef(0);
+  const lufsSmoothRef = useRef(-24);
 
   // Sync gain & mute smoothly without audio clicks
   useEffect(() => {
@@ -63,7 +72,9 @@ export function useStudioAudio(gainDb: number, mute: boolean) {
 
   const ensureContext = useCallback(async () => {
     if (!ctxRef.current) {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       const ctx = new AudioCtx();
       const gain = ctx.createGain();
       const mon = ctx.createGain();
@@ -109,7 +120,6 @@ export function useStudioAudio(gainDb: number, mute: boolean) {
       }
 
       if (next === 'synth' && !monitorOutput && !isAudioStarted) {
-        // Keep simulated animation silky even before user clicks monitor/mic
         return;
       }
 
@@ -133,7 +143,7 @@ export function useStudioAudio(gainDb: number, mute: boolean) {
               osc.disconnect();
               trim.disconnect();
             } catch {
-              // ignore already stopped
+              // ignore
             }
           };
           return;
@@ -216,7 +226,6 @@ export function useStudioAudio(gainDb: number, mute: boolean) {
     setMonitorOutput(next);
     if (next && source !== 'off' && !isAudioStarted) {
       await ensureContext();
-      // Start active Web Audio signal when enabling live speaker monitoring
       if (source === 'synth' || source === 'tone') {
         const ctx = ctxRef.current!;
         const bus = gainNodeRef.current!;
@@ -276,7 +285,6 @@ export function useStudioAudio(gainDb: number, mute: boolean) {
     }
   }, [ensureContext, isAudioStarted, monitorOutput, source, stopActiveNodes]);
 
-  // Read live meter data without triggering React re-renders inside animation loop
   const sampleMeters = useCallback((): MeterSnapshot => {
     const bufL = timeBufLRef.current;
     const bufR = timeBufRRef.current;
@@ -290,10 +298,23 @@ export function useStudioAudio(gainDb: number, mute: boolean) {
         rmsR: 0,
         dbL: -60,
         dbR: -60,
+        lufsShortTerm: -60,
+        correlation: 0,
         clipL: false,
         clipR: false,
+        packetDropped: false,
         waveform: bufL,
       };
+    }
+
+    // Trigger visual simulated dropout proportionally to effectiveDropRatePct
+    let packetDropped = false;
+    if (dropHoldRef.current > 0) {
+      dropHoldRef.current--;
+      packetDropped = true;
+    } else if (effectiveDropRatePct > 0.05 && Math.random() * 100 < effectiveDropRatePct * 0.45) {
+      dropHoldRef.current = 4;
+      packetDropped = true;
     }
 
     if (isAudioStarted && analyserLRef.current && analyserRRef.current) {
@@ -304,16 +325,27 @@ export function useStudioAudio(gainDb: number, mute: boolean) {
       let peakR = 0;
       let sumL = 0;
       let sumR = 0;
+      let sumLR = 0;
       for (let i = 0; i < bufL.length; i++) {
-        const l = Math.abs(bufL[i]);
-        const r = Math.abs(bufR[i]);
+        const sl = packetDropped ? 0 : bufL[i];
+        const sr = packetDropped ? 0 : bufR[i];
+        if (packetDropped) bufL[i] = 0;
+        const l = Math.abs(sl);
+        const r = Math.abs(sr);
         if (l > peakL) peakL = l;
         if (r > peakR) peakR = r;
-        sumL += l * l;
-        sumR += r * r;
+        sumL += sl * sl;
+        sumR += sr * sr;
+        sumLR += sl * sr;
       }
       const rmsL = Math.sqrt(sumL / bufL.length);
       const rmsR = Math.sqrt(sumR / bufR.length);
+      const denom = Math.sqrt(sumL * sumR);
+      const correlation = denom > 1e-6 ? Math.max(-1, Math.min(1, sumLR / denom)) : 1;
+      const meanSq = Math.max(1e-7, (sumL + sumR) / (2 * bufL.length));
+      const instLufs = Math.max(-60, Math.min(0, -0.691 + 10 * Math.log10(meanSq)));
+      lufsSmoothRef.current = lufsSmoothRef.current * 0.92 + instLufs * 0.08;
+
       return {
         peakL,
         peakR,
@@ -321,23 +353,32 @@ export function useStudioAudio(gainDb: number, mute: boolean) {
         rmsR,
         dbL: linearToDb(peakL),
         dbR: linearToDb(peakR),
+        lufsShortTerm: lufsSmoothRef.current,
+        correlation,
         clipL: peakL >= 0.99,
         clipR: peakR >= 0.99,
+        packetDropped,
         waveform: bufL,
       };
     }
 
-    // Smooth mathematical preview signal for immediate visual feedback on page load
+    // Smooth preview signal when audio output hasn't been unlocked yet
     simPhaseRef.current += 0.045;
     const t = simPhaseRef.current;
     const gainLin = mute ? 0 : Math.pow(10, gainDb / 20);
-    const pulse = source === 'tone' ? 0.55 : 0.34 + 0.24 * Math.abs(Math.sin(t * 0.7)) + 0.14 * Math.abs(Math.sin(t * 1.9));
-    const peakL = Math.min(1.15, pulse * gainLin * (0.94 + 0.08 * Math.sin(t * 1.3)));
-    const peakR = Math.min(1.15, pulse * gainLin * (0.91 + 0.1 * Math.cos(t * 1.1)));
+    const pulse =
+      source === 'tone'
+        ? 0.55
+        : 0.34 + 0.24 * Math.abs(Math.sin(t * 0.7)) + 0.14 * Math.abs(Math.sin(t * 1.9));
+    const dropFactor = packetDropped ? 0.04 : 1;
+    const peakL = Math.min(1.15, pulse * gainLin * dropFactor * (0.94 + 0.08 * Math.sin(t * 1.3)));
+    const peakR = Math.min(1.15, pulse * gainLin * dropFactor * (0.91 + 0.1 * Math.cos(t * 1.1)));
 
     for (let i = 0; i < bufL.length; i++) {
       const phase = (i / bufL.length) * Math.PI * 2;
-      if (source === 'tone') {
+      if (packetDropped) {
+        bufL[i] = 0;
+      } else if (source === 'tone') {
         bufL[i] = Math.sin(phase * 6 + t * 5) * peakL * 0.85;
       } else {
         bufL[i] =
@@ -349,18 +390,28 @@ export function useStudioAudio(gainDb: number, mute: boolean) {
       }
     }
 
+    const rmsL = peakL * 0.707;
+    const rmsR = peakR * 0.707;
+    const meanSq = Math.max(1e-7, (rmsL * rmsL + rmsR * rmsR) / 2);
+    const instLufs = mute ? -60 : Math.max(-60, Math.min(0, -0.691 + 10 * Math.log10(meanSq)));
+    lufsSmoothRef.current = lufsSmoothRef.current * 0.92 + instLufs * 0.08;
+    const correlation = source === 'tone' ? 1.0 : Math.max(-0.2, Math.min(0.98, 0.78 + 0.16 * Math.sin(t * 0.45)));
+
     return {
       peakL,
       peakR,
-      rmsL: peakL * 0.707,
-      rmsR: peakR * 0.707,
+      rmsL,
+      rmsR,
       dbL: linearToDb(peakL),
       dbR: linearToDb(peakR),
+      lufsShortTerm: lufsSmoothRef.current,
+      correlation,
       clipL: peakL >= 0.99,
       clipR: peakR >= 0.99,
+      packetDropped,
       waveform: bufL,
     };
-  }, [gainDb, isAudioStarted, mute, source]);
+  }, [effectiveDropRatePct, gainDb, isAudioStarted, mute, source]);
 
   useEffect(() => {
     return () => {

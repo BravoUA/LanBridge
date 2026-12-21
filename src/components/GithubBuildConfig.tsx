@@ -166,6 +166,24 @@ git push origin v${config.version}`;
               </label>
             ))}
           </div>
+          {config.formats.obsSource && (
+            <label className="flex items-center justify-between gap-4 pt-3 mt-1 border-t border-[#262b36] cursor-pointer">
+              <div>
+                <div className="text-sm font-medium text-[#e6e9ef]">
+                  Автоматично завантажувати OBS Studio SDK (libobs)
+                </div>
+                <div className="text-xs text-[#9aa3b2] mt-0.5">
+                  Клонує obs-studio 30.2.3 у runner, щоб obs-lanbridge компілювався без ручної установки
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={config.autoDownloadObsSdk}
+                onChange={(e) => onChange('autoDownloadObsSdk', e.target.checked)}
+                className="accent-[#e5a93b] w-4 h-4 rounded cursor-pointer shrink-0"
+              />
+            </label>
+          )}
         </div>
       </div>
 

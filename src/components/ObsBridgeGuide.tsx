@@ -217,6 +217,13 @@ export function ObsBridgeGuide({ config, metrics }: ObsBridgeGuideProps) {
                 <strong className="text-[#e6e9ef]">{config.pluginName} Audio Input</strong>, вкажіть
                 IP <code className="font-mono text-[#e6e9ef]">{config.targetHost}</code> і порт{' '}
                 <code className="font-mono text-[#e6e9ef]">{config.port}</code>.
+                {config.enableEncryption && (
+                  <>
+                    {' '}
+                    Також введіть ваш ключ шифрування у полі{' '}
+                    <strong className="text-[#e6e9ef]">Optional Encryption Key (PSK)</strong>.
+                  </>
+                )}
               </p>
             </div>
           ) : (

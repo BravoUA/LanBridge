@@ -59,6 +59,10 @@ export default function App() {
     []
   );
 
+  const applyPreset = useCallback((patch: Partial<PluginConfig>) => {
+    setConfig((prev) => ({ ...prev, ...patch }));
+  }, []);
+
   const metrics = useMemo(() => calculateStreamMetrics(config), [config]);
 
   const {
@@ -68,7 +72,7 @@ export default function App() {
     toggleMonitor,
     audioError,
     sampleMeters,
-  } = useStudioAudio(config.gainDb, config.mute);
+  } = useStudioAudio(config.gainDb, config.mute, metrics.effectiveDropRatePct);
 
   const handleDownloadZip = useCallback(async () => {
     if (zipStatus === 'building') return;
@@ -171,6 +175,7 @@ export default function App() {
             config={config}
             metrics={metrics}
             onChange={updateConfig}
+            onApplyPreset={applyPreset}
             audioSource={source}
             onSelectSource={selectSource}
             monitorOutput={monitorOutput}
