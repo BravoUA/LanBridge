@@ -40,6 +40,7 @@ void UdpAudioTransport::startSender(const TransportConfig& cfg) {
     jitterPackets_ = (std::max)(0, (std::min)(8, cfg.jitterPackets));
     enableDiscovery_ = cfg.enableDiscovery;
     enableAsrc_ = cfg.enableAsrc;
+    enableRtpAes67_ = cfg.enableRtpAes67;
     isSender_ = true;
     isSenderAtomic_.store(true, std::memory_order_relaxed);
 
@@ -132,6 +133,7 @@ void UdpAudioTransport::startReceiver(const TransportConfig& cfg) {
     jitterPackets_ = (std::max)(0, (std::min)(8, cfg.jitterPackets));
     enableDiscovery_ = cfg.enableDiscovery;
     enableAsrc_ = cfg.enableAsrc;
+    enableRtpAes67_ = cfg.enableRtpAes67;
     isSender_ = false;
     isSenderAtomic_.store(false, std::memory_order_relaxed);
 
@@ -271,6 +273,8 @@ void UdpAudioTransport::run() {
 
             if (encodedBytes > 0) {
                 uint8_t flags = 0;
+                if (enableRtpAes67_)
+                    flags |= static_cast<uint8_t>(PacketFlags::Aes67Rtp);
                 if (cipher_.isEnabled()) {
                     encodedBytes = cipher_.seal(packet.data() + sizeof(FrameHeader), encodedBytes, sequence_);
                     flags |= static_cast<uint8_t>(PacketFlags::Encrypted);

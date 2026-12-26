@@ -1,8 +1,26 @@
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "Net/UdpAudioTransport.h"
+#include <array>
 #include <atomic>
 #include <mutex>
+#include <vector>
+
+struct LanBridgeMetrics {
+    float bufferMs = 0.0f;
+    float codecMs = 0.0f;
+    float networkMs = 0.0f;
+    float jitterMs = 0.0f;
+    float totalMs = 0.0f;
+    float wireKbps = 0.0f;
+    float packetsPerSec = 0.0f;
+    int bytesPerPacket = 0;
+    bool mtuSafe = true;
+    int activeChannels = 2;
+    int requestedChannels = 2;
+    bool opusRateWarning = false;
+    bool asrcOff = false;
+};
 
 class LanBridgeAudioProcessor : public juce::AudioProcessor {
 public:
@@ -34,6 +52,7 @@ public:
     // Live UI actions (thread-safe)
     void applyNetworkSettings(const juce::String& host, int port,
                               const juce::String& streamName, const juce::String& psk);
+    void applyPreset(int presetIndex);
     void startStream();
     void stopStream();
     bool isStreamRunning() const noexcept { return transport.isRunning(); }
@@ -43,9 +62,13 @@ public:
     juce::String getStreamName() const;
     juce::String getPskKey() const;
     double getCurrentSampleRate() const noexcept { return currentSampleRate_.load(std::memory_order_relaxed); }
+    int getHostChannels() const noexcept { return currentChannels_.load(std::memory_order_relaxed); }
     int getSelectedBufferSamples() const;
     int getSelectedJitterPackets() const;
+    int getSelectedChannels() const;
+    int getSelectedTransportMode() const;
     float getEstimatedLatencyMs() const;
+    LanBridgeMetrics getStreamMetrics() const;
     static juce::String getLocalIpSummary();
 
     juce::AudioProcessorValueTreeState apvts;
@@ -58,6 +81,7 @@ public:
 private:
     juce::AudioProcessorValueTreeState::ParameterLayout createParams();
     lanbridge::TransportConfig buildTransportConfig() const;
+    float nextTestSample(int channel, int mode, double sampleRate) noexcept;
 
     mutable std::mutex settingsMutex_;
     juce::String targetHost_ { "239.255.10.10" };
@@ -69,6 +93,9 @@ private:
     std::atomic<int> currentChannels_ { 2 };
     std::atomic<bool> wantRunning_ { true };
     std::vector<float> interleavedScratch_;
+    double testPhase_ = 0.0;
+    std::array<double, 4> chordPhases_ { 0.0, 0.0, 0.0, 0.0 };
+    double chordLfoPhase_ = 0.0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(LanBridgeAudioProcessor)
 };

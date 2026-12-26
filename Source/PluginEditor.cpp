@@ -10,18 +10,27 @@ const juce::Colour kTextMain   { 0xffe6e9ef };
 const juce::Colour kTextMuted  { 0xff9aa3b2 };
 const juce::Colour kTextDim    { 0xff6c7587 };
 const juce::Colour kAccent     { 0xffe5a93b };
+const juce::Colour kBlue       { 0xff60a5fa };
+const juce::Colour kSlate      { 0xff94a3b8 };
 const juce::Colour kGreen      { 0xff22c55e };
 const juce::Colour kRed        { 0xffef4444 };
 }
 
+juce::String LanBridgeAudioProcessorEditor::tr(const char* utf8Text) {
+    return juce::String::fromUTF8(utf8Text);
+}
+
 LanBridgeAudioProcessorEditor::LanBridgeAudioProcessorEditor(LanBridgeAudioProcessor& p)
     : AudioProcessorEditor(&p), processor_(p) {
-    setSize(720, 520);
+    setSize(860, 700);
 
     localIpText_ = LanBridgeAudioProcessor::getLocalIpSummary();
     prevRateMs_ = juce::Time::currentTimeMillis();
 
     // Header buttons
+    txButton_.setButtonText(tr("TX Передавач"));
+    rxButton_.setButtonText(tr("RX Приймач"));
+    startStopButton_.setButtonText(tr("СТОП"));
     addAndMakeVisible(txButton_);
     addAndMakeVisible(rxButton_);
     addAndMakeVisible(startStopButton_);
@@ -31,41 +40,63 @@ LanBridgeAudioProcessorEditor::LanBridgeAudioProcessorEditor(LanBridgeAudioProce
     startStopButton_.onClick = [this] {
         if (processor_.isStreamRunning()) {
             processor_.stopStream();
-            feedbackText_ = "Stream stopped";
+            feedbackText_ = tr("Потік зупинено");
         } else {
             applyNetworkFromUi();
             processor_.startStream();
-            feedbackText_ = "Stream started";
+            feedbackText_ = tr("Потік запущено");
         }
         feedbackTimer_ = 75;
     };
 
+    // Scenario preset buttons
+    const char* presetLabels[4] = {
+        "Кабель 1 Gbps (PCM24)",
+        "Wi-Fi без втрат (FLAC)",
+        "Opus 256 кбіт/с (Wi-Fi)",
+        "4 канали (PCM16)"
+    };
+    for (size_t i = 0; i < presetButtons_.size(); ++i) {
+        presetButtons_[i].setButtonText(tr(presetLabels[i]));
+        presetButtons_[i].onClick = [this, i] { handlePresetClick(static_cast<int>(i)); };
+        addAndMakeVisible(presetButtons_[i]);
+    }
+
+    // Transport selector buttons
+    const char* transportLabels[3] = { "Multicast", "Unicast", "RTP / AES67" };
+    for (size_t i = 0; i < transportButtons_.size(); ++i) {
+        transportButtons_[i].setButtonText(tr(transportLabels[i]));
+        transportButtons_[i].onClick = [this, i] { setTransportMode(static_cast<int>(i)); };
+        addAndMakeVisible(transportButtons_[i]);
+    }
+
     // Network editors
-    styleDarkEditor(hostEditor_, "239.255.10.10 or PC IP");
-    hostEditor_.setText(processor_.getTargetHost(), false);
+    styleDarkEditor(hostEditor_, tr("239.255.10.10 або IP ПК"));
+    hostEditor_.setText(processor_.getTargetHost(), juce::dontSendNotification);
     addAndMakeVisible(hostEditor_);
 
     styleDarkEditor(portEditor_, "49160");
     portEditor_.setInputRestrictions(5, "0123456789");
-    portEditor_.setText(juce::String(processor_.getTargetPort()), false);
+    portEditor_.setText(juce::String(processor_.getTargetPort()), juce::dontSendNotification);
     addAndMakeVisible(portEditor_);
 
-    styleDarkEditor(nameEditor_, "Name (* = any RX)");
-    nameEditor_.setText(processor_.getStreamName(), false);
+    styleDarkEditor(nameEditor_, tr("Імʼя (* = будь-який RX)"));
+    nameEditor_.setText(processor_.getStreamName(), juce::dontSendNotification);
     addAndMakeVisible(nameEditor_);
 
-    styleDarkEditor(pskEditor_, "Optional PSK (any length)");
+    styleDarkEditor(pskEditor_, tr("Ключ PSK (необовʼязково)"));
     pskEditor_.setPasswordCharacter(0x2022);
-    pskEditor_.setText(processor_.getPskKey(), false);
+    pskEditor_.setText(processor_.getPskKey(), juce::dontSendNotification);
     addAndMakeVisible(pskEditor_);
 
+    applyButton_.setButtonText(tr("Застосувати"));
     applyButton_.setColour(juce::TextButton::buttonColourId, kAccent);
     applyButton_.setColour(juce::TextButton::textColourOffId, kBgCanvas);
     applyButton_.onClick = [this] { applyNetworkFromUi(); };
     addAndMakeVisible(applyButton_);
 
     styleDarkCombo(discoveredBox_);
-    discoveredBox_.setTextWhenNothingSelected("No LAN streams detected yet...");
+    discoveredBox_.setTextWhenNothingSelected(tr("Поки що не знайдено жодного потоку в LAN..."));
     discoveredBox_.onChange = [this] {
         const int idx = discoveredBox_.getSelectedItemIndex();
         if (idx >= 0 && idx < static_cast<int>(lastStreams_.size())) {
@@ -78,9 +109,15 @@ LanBridgeAudioProcessorEditor::LanBridgeAudioProcessorEditor(LanBridgeAudioProce
             portEditor_.repaint();
             nameEditor_.repaint();
 
+            const bool isMulti = s.hostIp.startsWith("224.") || s.hostIp.startsWith("239.");
+            if (auto* tParam = dynamic_cast<juce::RangedAudioParameter*>(processor_.apvts.getParameter("transport"))) {
+                tParam->beginChangeGesture();
+                tParam->setValueNotifyingHost(tParam->convertTo0to1(isMulti ? 0.0f : 1.0f));
+                tParam->endChangeGesture();
+            }
             if (auto* param = processor_.apvts.getParameter("mode")) {
                 param->beginChangeGesture();
-                param->setValueNotifyingHost(1.0f); // Switch to RX Receiver without double-restarting transport
+                param->setValueNotifyingHost(1.0f); // RX without double restart
                 param->endChangeGesture();
             }
             applyNetworkFromUi();
@@ -90,48 +127,79 @@ LanBridgeAudioProcessorEditor::LanBridgeAudioProcessorEditor(LanBridgeAudioProce
 
     // Audio & Codec controls
     styleDarkCombo(codecBox_);
-    codecBox_.addItemList({ "PCM 24-bit", "PCM 16-bit", "FLAC (Lossless)", "Opus Low-Delay" }, 1);
+    codecBox_.addItemList({
+        tr("PCM 24-біт"),
+        tr("PCM 16-біт"),
+        tr("FLAC (без втрат)"),
+        tr("Opus Low-Delay")
+    }, 1);
     codecBox_.onChange = [this] {
         if (processor_.isStreamRunning()) processor_.startStream();
     };
     addAndMakeVisible(codecBox_);
 
     styleDarkCombo(bufferBox_);
-    bufferBox_.addItemList({ "32 smp", "64 smp", "128 smp", "256 smp", "512 smp" }, 1);
+    bufferBox_.addItemList({
+        tr("32 семпл."),
+        tr("64 семпл."),
+        tr("128 семпл."),
+        tr("256 семпл."),
+        tr("512 семпл.")
+    }, 1);
     bufferBox_.onChange = [this] {
         if (processor_.isStreamRunning()) processor_.startStream();
     };
     addAndMakeVisible(bufferBox_);
 
     styleDarkCombo(jitterBox_);
-    jitterBox_.addItemList({ "0 pkts", "1 pkt", "2 pkts", "3 pkts", "4 pkts", "6 pkts" }, 1);
+    jitterBox_.addItemList({
+        tr("0 пак."),
+        tr("1 пак."),
+        tr("2 пак."),
+        tr("3 пак."),
+        tr("4 пак."),
+        tr("6 пак.")
+    }, 1);
     jitterBox_.onChange = [this] {
         if (processor_.isStreamRunning()) processor_.startStream();
     };
     addAndMakeVisible(jitterBox_);
 
-    bitrateSlider_.setSliderStyle(juce::Slider::LinearHorizontal);
-    bitrateSlider_.setTextBoxStyle(juce::Slider::TextBoxRight, false, 72, 22);
-    bitrateSlider_.setTextValueSuffix(" kbps");
-    bitrateSlider_.setColour(juce::Slider::trackColourId, kAccent);
-    bitrateSlider_.setColour(juce::Slider::thumbColourId, kAccent);
-    bitrateSlider_.setColour(juce::Slider::backgroundColourId, kBorder);
-    bitrateSlider_.setColour(juce::Slider::textBoxTextColourId, kTextMain);
-    bitrateSlider_.setColour(juce::Slider::textBoxOutlineColourId, kBorder);
+    styleDarkCombo(channelsBox_);
+    channelsBox_.addItemList({ tr("1 кан."), tr("2 кан."), tr("4 кан.") }, 1);
+    channelsBox_.onChange = [this] {
+        if (processor_.isStreamRunning()) processor_.startStream();
+    };
+    addAndMakeVisible(channelsBox_);
+
+    styleDarkCombo(testSignalBox_);
+    testSignalBox_.addItemList({
+        tr("Вимкнено (робочий звук)"),
+        tr("Тон 1 кГц (-12 dB)"),
+        tr("Студійний акорд Cmaj7")
+    }, 1);
+    addAndMakeVisible(testSignalBox_);
+
+    styleSlider(bitrateSlider_, tr(" кбіт/с"), 82);
     bitrateSlider_.onDragEnd = [this] {
         if (processor_.isStreamRunning()) processor_.startStream();
     };
     addAndMakeVisible(bitrateSlider_);
 
-    gainSlider_.setSliderStyle(juce::Slider::LinearHorizontal);
-    gainSlider_.setTextBoxStyle(juce::Slider::TextBoxRight, false, 72, 22);
-    gainSlider_.setTextValueSuffix(" dB");
-    gainSlider_.setColour(juce::Slider::trackColourId, kAccent);
-    gainSlider_.setColour(juce::Slider::thumbColourId, kAccent);
-    gainSlider_.setColour(juce::Slider::backgroundColourId, kBorder);
-    gainSlider_.setColour(juce::Slider::textBoxTextColourId, kTextMain);
-    gainSlider_.setColour(juce::Slider::textBoxOutlineColourId, kBorder);
+    styleSlider(flacLevelSlider_, tr(" рів."), 68);
+    flacLevelSlider_.onDragEnd = [this] {
+        if (processor_.isStreamRunning()) processor_.startStream();
+    };
+    addAndMakeVisible(flacLevelSlider_);
+
+    styleSlider(gainSlider_, " dB", 72);
     addAndMakeVisible(gainSlider_);
+
+    muteButton_.setButtonText(tr("Тиша"));
+    fecButton_.setButtonText(tr("FEC / PLC"));
+    asrcButton_.setButtonText(tr("ASRC"));
+    dscpButton_.setButtonText(tr("DSCP QoS"));
+    discoveryButton_.setButtonText(tr("Автопошук LAN"));
 
     styleToggle(muteButton_);
     styleToggle(fecButton_);
@@ -151,16 +219,19 @@ LanBridgeAudioProcessorEditor::LanBridgeAudioProcessorEditor(LanBridgeAudioProce
     addAndMakeVisible(discoveryButton_);
 
     // Wire APVTS attachments so EVERY control drives real DSP parameters
-    codecAttach_     = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "codec", codecBox_);
-    bufferAttach_    = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "buffer", bufferBox_);
-    jitterAttach_    = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "jitter", jitterBox_);
-    bitrateAttach_   = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(processor_.apvts, "bitrate", bitrateSlider_);
-    gainAttach_      = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(processor_.apvts, "gain", gainSlider_);
-    muteAttach_      = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "mute", muteButton_);
-    fecAttach_       = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "fec", fecButton_);
-    asrcAttach_      = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "asrc", asrcButton_);
-    dscpAttach_      = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "dscp", dscpButton_);
-    discoveryAttach_ = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "discovery", discoveryButton_);
+    codecAttach_      = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "codec", codecBox_);
+    bufferAttach_     = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "buffer", bufferBox_);
+    jitterAttach_     = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "jitter", jitterBox_);
+    channelsAttach_   = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "channels", channelsBox_);
+    testSignalAttach_ = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "testSignal", testSignalBox_);
+    bitrateAttach_    = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(processor_.apvts, "bitrate", bitrateSlider_);
+    flacLevelAttach_  = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(processor_.apvts, "flacLevel", flacLevelSlider_);
+    gainAttach_       = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(processor_.apvts, "gain", gainSlider_);
+    muteAttach_       = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "mute", muteButton_);
+    fecAttach_        = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "fec", fecButton_);
+    asrcAttach_       = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "asrc", asrcButton_);
+    dscpAttach_       = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "dscp", dscpButton_);
+    discoveryAttach_  = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "discovery", discoveryButton_);
 
     startTimerHz(30);
 }
@@ -171,7 +242,7 @@ void LanBridgeAudioProcessorEditor::styleDarkEditor(juce::TextEditor& ed, const 
     ed.setColour(juce::TextEditor::outlineColourId, kBorder);
     ed.setColour(juce::TextEditor::focusedOutlineColourId, kAccent);
     ed.setTextToShowWhenEmpty(placeholder, kTextDim);
-    ed.setFont(juce::FontOptions(13.0f));
+    ed.setFont(juce::FontOptions(12.5f));
 }
 
 void LanBridgeAudioProcessorEditor::styleDarkCombo(juce::ComboBox& box) {
@@ -187,6 +258,17 @@ void LanBridgeAudioProcessorEditor::styleToggle(juce::ToggleButton& btn) {
     btn.setColour(juce::ToggleButton::tickDisabledColourId, kTextDim);
 }
 
+void LanBridgeAudioProcessorEditor::styleSlider(juce::Slider& slider, const juce::String& suffix, int textBoxWidth) {
+    slider.setSliderStyle(juce::Slider::LinearHorizontal);
+    slider.setTextBoxStyle(juce::Slider::TextBoxRight, false, textBoxWidth, 22);
+    slider.setTextValueSuffix(suffix);
+    slider.setColour(juce::Slider::trackColourId, kAccent);
+    slider.setColour(juce::Slider::thumbColourId, kAccent);
+    slider.setColour(juce::Slider::backgroundColourId, kBorder);
+    slider.setColour(juce::Slider::textBoxTextColourId, kTextMain);
+    slider.setColour(juce::Slider::textBoxOutlineColourId, kBorder);
+}
+
 void LanBridgeAudioProcessorEditor::setMode(bool isTx) {
     if (auto* param = processor_.apvts.getParameter("mode")) {
         param->beginChangeGesture();
@@ -199,8 +281,61 @@ void LanBridgeAudioProcessorEditor::setMode(bool isTx) {
         nameEditor_.getText(),
         pskEditor_.getText()
     );
-    feedbackText_ = isTx ? "Switched to TX Sender" : "Switched to RX Receiver";
+    feedbackText_ = tr(isTx ? "Режим: TX Передавач" : "Режим: RX Приймач");
     feedbackTimer_ = 75;
+    repaint();
+}
+
+void LanBridgeAudioProcessorEditor::setTransportMode(int transportIdx) {
+    if (auto* param = dynamic_cast<juce::RangedAudioParameter*>(processor_.apvts.getParameter("transport"))) {
+        param->beginChangeGesture();
+        param->setValueNotifyingHost(param->convertTo0to1(static_cast<float>(transportIdx)));
+        param->endChangeGesture();
+    }
+    const juce::String curHost = hostEditor_.getText().trim();
+    const bool isCurMulti = curHost.startsWith("239.") || curHost.startsWith("224.");
+    if (transportIdx == 1 && isCurMulti) {
+        hostEditor_.setText("192.168.1.50", juce::dontSendNotification);
+        hostEditor_.repaint();
+    } else if (transportIdx != 1 && !isCurMulti) {
+        hostEditor_.setText("239.255.10.10", juce::dontSendNotification);
+        hostEditor_.repaint();
+    }
+    applyNetworkFromUi();
+}
+
+void LanBridgeAudioProcessorEditor::handlePresetClick(int presetIndex) {
+    processor_.applyPreset(presetIndex);
+    const juce::String curHost = hostEditor_.getText().trim();
+    const bool isCurMulti = curHost.startsWith("239.") || curHost.startsWith("224.");
+    if (presetIndex == 2 && isCurMulti) {
+        hostEditor_.setText("192.168.1.50", juce::dontSendNotification);
+        hostEditor_.repaint();
+        processor_.applyNetworkSettings(
+            hostEditor_.getText(),
+            portEditor_.getText().getIntValue(),
+            nameEditor_.getText(),
+            pskEditor_.getText()
+        );
+    } else if (presetIndex != 2 && !isCurMulti) {
+        hostEditor_.setText("239.255.10.10", juce::dontSendNotification);
+        hostEditor_.repaint();
+        processor_.applyNetworkSettings(
+            hostEditor_.getText(),
+            portEditor_.getText().getIntValue(),
+            nameEditor_.getText(),
+            pskEditor_.getText()
+        );
+    }
+
+    const char* names[4] = {
+        "Пресет: Кабель 1 Gbps",
+        "Пресет: Wi-Fi без втрат (FLAC)",
+        "Пресет: Opus 256 кбіт/с",
+        "Пресет: 4 канали (PCM16)"
+    };
+    feedbackText_ = tr(names[juce::jlimit(0, 3, presetIndex)]);
+    feedbackTimer_ = 90;
     repaint();
 }
 
@@ -208,7 +343,7 @@ void LanBridgeAudioProcessorEditor::applyNetworkFromUi() {
     const int port = juce::jlimit(1024, 65535, portEditor_.getText().getIntValue() > 0
                                                ? portEditor_.getText().getIntValue()
                                                : 49160);
-    portEditor_.setText(juce::String(port), false);
+    portEditor_.setText(juce::String(port), juce::dontSendNotification);
 
     processor_.applyNetworkSettings(
         hostEditor_.getText(),
@@ -218,10 +353,10 @@ void LanBridgeAudioProcessorEditor::applyNetworkFromUi() {
     );
     const uint32_t sid = processor_.transport.getActiveStreamId();
     const juce::String idTag = sid == 0
-        ? "ANY *"
+        ? tr("БУДЬ-ЯКИЙ *")
         : "#" + juce::String::toHexString(static_cast<juce::int64>(sid)).paddedLeft('0', 8).toUpperCase();
-    const juce::String encTag = processor_.transport.isEncryptionEnabled() ? " ENC" : " OPEN";
-    feedbackText_ = "Applied: " + processor_.transport.getActiveHost() + ":"
+    const juce::String encTag = processor_.transport.isEncryptionEnabled() ? tr(" ШИФР.") : tr(" ВІДКР.");
+    feedbackText_ = tr("Застосовано: ") + processor_.transport.getActiveHost() + ":"
         + juce::String(processor_.transport.getActivePort()) + " [" + idTag + encTag + "]";
     feedbackTimer_ = 90;
     repaint();
@@ -268,7 +403,7 @@ void LanBridgeAudioProcessorEditor::timerCallback() {
     else if (holdDecayR_ > 0) --holdDecayR_;
     else holdPeakR_ *= 0.92f;
 
-    // Button visual state sync
+    // Header button state sync
     const bool isTx = processor_.apvts.getRawParameterValue("mode")->load() < 0.5f;
     txButton_.setColour(juce::TextButton::buttonColourId, isTx ? kAccent : kBgRecess);
     txButton_.setColour(juce::TextButton::textColourOffId, isTx ? kBgCanvas : kTextMuted);
@@ -276,9 +411,32 @@ void LanBridgeAudioProcessorEditor::timerCallback() {
     rxButton_.setColour(juce::TextButton::textColourOffId, !isTx ? kBgCanvas : kTextMuted);
 
     const bool running = processor_.isStreamRunning();
-    startStopButton_.setButtonText(running ? "STOP" : "START");
+    startStopButton_.setButtonText(tr(running ? "СТОП" : "СТАРТ"));
     startStopButton_.setColour(juce::TextButton::buttonColourId, running ? juce::Colour(0xff3a1d20) : juce::Colour(0xff183524));
     startStopButton_.setColour(juce::TextButton::textColourOffId, running ? juce::Colour(0xfffca5a5) : kGreen);
+
+    // Preset highlight sync
+    const int codecIdx = static_cast<int>(processor_.apvts.getRawParameterValue("codec")->load());
+    const int bufIdx = static_cast<int>(processor_.apvts.getRawParameterValue("buffer")->load());
+    const int chIdx = static_cast<int>(processor_.apvts.getRawParameterValue("channels")->load());
+    const bool presetActive[4] = {
+        codecIdx == 0 && bufIdx == 1 && chIdx == 1,
+        codecIdx == 2 && bufIdx == 2 && chIdx == 1,
+        codecIdx == 3 && bufIdx == 2 && chIdx == 1,
+        codecIdx == 1 && bufIdx == 2 && chIdx == 2
+    };
+    for (size_t i = 0; i < presetButtons_.size(); ++i) {
+        presetButtons_[i].setColour(juce::TextButton::buttonColourId, presetActive[i] ? juce::Colour(0xff2c2416) : kBgRecess);
+        presetButtons_[i].setColour(juce::TextButton::textColourOffId, presetActive[i] ? kAccent : kTextMuted);
+    }
+
+    // Transport button highlight sync
+    const int tMode = processor_.getSelectedTransportMode();
+    for (size_t i = 0; i < transportButtons_.size(); ++i) {
+        const bool active = (static_cast<int>(i) == tMode);
+        transportButtons_[i].setColour(juce::TextButton::buttonColourId, active ? juce::Colour(0xff2c2416) : kBgRecess);
+        transportButtons_[i].setColour(juce::TextButton::textColourOffId, active ? kAccent : kTextMuted);
+    }
 
     // Live bitrate calculation every ~500 ms
     const int64_t now = juce::Time::currentTimeMillis();
@@ -304,6 +462,13 @@ void LanBridgeAudioProcessorEditor::timerCallback() {
 void LanBridgeAudioProcessorEditor::paint(juce::Graphics& g) {
     g.fillAll(kBgCanvas);
 
+    auto drawCard = [&](float x, float y, float w, float h) {
+        g.setColour(kBgPanel);
+        g.fillRoundedRectangle(x, y, w, h, 10.0f);
+        g.setColour(kBorder);
+        g.drawRoundedRectangle(x, y, w, h, 10.0f, 1.0f);
+    };
+
     // Top Header Bar
     g.setColour(kBgPanel);
     g.fillRect(0, 0, getWidth(), 56);
@@ -312,78 +477,75 @@ void LanBridgeAudioProcessorEditor::paint(juce::Graphics& g) {
 
     g.setColour(kTextMain);
     g.setFont(juce::FontOptions(20.0f, juce::Font::bold));
-    g.drawText("LanBridge", 20, 10, 140, 24, juce::Justification::left);
+    g.drawText("LanBridge", 20, 9, 160, 24, juce::Justification::left);
 
     const bool running = processor_.isStreamRunning();
     const bool isTx = processor_.apvts.getRawParameterValue("mode")->load() < 0.5f;
     const uint32_t activeId = processor_.transport.getActiveStreamId();
     const juce::String idBadge = activeId == 0
-        ? "ANY *"
+        ? tr("БУДЬ-ЯКИЙ *")
         : processor_.getStreamName() + " #"
             + juce::String::toHexString(static_cast<juce::int64>(activeId)).paddedLeft('0', 8).toUpperCase();
     g.setColour(running ? (isTx ? kAccent : kGreen) : kRed);
     g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
-    const juce::String encBadge = processor_.transport.isEncryptionEnabled() ? " ENC" : " OPEN";
+    const juce::String encBadge = processor_.transport.isEncryptionEnabled() ? tr(" ШИФР.") : tr(" ВІДКР.");
     const juce::String statusText = running
         ? (isTx ? "TX [" : "RX [") + idBadge + encBadge + (isTx ? "] -> " : "] <- ")
             + processor_.transport.getActiveHost() + ":" + juce::String(processor_.transport.getActivePort())
-        : "STOPPED";
-    g.drawText(statusText, 20, 33, 392, 16, juce::Justification::left);
+        : tr("ЗУПИНЕНО");
+    g.drawText(statusText, 20, 33, 486, 16, juce::Justification::left);
 
-    // Card 1: Network & Routing
-    g.setColour(kBgPanel);
-    g.fillRoundedRectangle(20.0f, 70.0f, 680.0f, 152.0f, 10.0f);
-    g.setColour(kBorder);
-    g.drawRoundedRectangle(20.0f, 70.0f, 680.0f, 152.0f, 10.0f, 1.0f);
+    // Card 1: Scenario Presets
+    drawCard(20.0f, 68.0f, 820.0f, 52.0f);
 
+    // Card 2: Network Routing
+    drawCard(20.0f, 130.0f, 820.0f, 156.0f);
     g.setColour(kTextMain);
     g.setFont(juce::FontOptions(13.0f, juce::Font::bold));
-    g.drawText("Network Routing", 36, 80, 180, 20, juce::Justification::left);
+    g.drawText(tr("Мережева маршрутизація"), 36, 138, 250, 20, juce::Justification::left);
 
     g.setColour(kTextMuted);
     g.setFont(juce::FontOptions(11.0f));
-    g.drawText("This PC LAN IP: " + localIpText_, 320, 80, 364, 20, juce::Justification::right);
+    g.drawText(tr("IP цього ПК: ") + localIpText_, 300, 138, 524, 20, juce::Justification::right);
 
     g.setColour(kTextDim);
-    g.drawText("Destination / Multicast IP", 36, 104, 186, 14, juce::Justification::left);
-    g.drawText("UDP Port", 230, 104, 76, 14, juce::Justification::left);
-    g.drawText("Stream Name / Filter (*=any)", 314, 104, 168, 14, juce::Justification::left);
-    g.drawText("PSK Key (optional)", 490, 104, 124, 14, juce::Justification::left);
-    g.drawText("Auto-Discovered LAN Streams", 36, 158, 260, 14, juce::Justification::left);
+    g.drawText(tr("Режим мережевого транспорту (для Wi-Fi краще Unicast)"), 374, 166, 450, 16, juce::Justification::right);
+    g.drawText(tr("IP / Multicast адреса"), 36, 192, 196, 14, juce::Justification::left);
+    g.drawText(tr("UDP Порт"), 240, 192, 76, 14, juce::Justification::left);
+    g.drawText(tr("Імʼя / фільтр (* = будь-який)"), 324, 192, 206, 14, juce::Justification::left);
+    g.drawText(tr("Ключ PSK (необовʼязково)"), 538, 192, 182, 14, juce::Justification::left);
+    g.drawText(tr("Знайдені потоки у LAN"), 36, 238, 260, 14, juce::Justification::left);
 
     if (feedbackTimer_ > 0 && feedbackText_.isNotEmpty()) {
         g.setColour(kGreen);
         g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
-        g.drawText(feedbackText_, 360, 158, 324, 16, juce::Justification::right);
+        g.drawText(feedbackText_, 320, 238, 504, 15, juce::Justification::right);
     }
 
-    // Card 2: Audio & Codec
-    g.setColour(kBgPanel);
-    g.fillRoundedRectangle(20.0f, 236.0f, 680.0f, 138.0f, 10.0f);
-    g.setColour(kBorder);
-    g.drawRoundedRectangle(20.0f, 236.0f, 680.0f, 138.0f, 10.0f, 1.0f);
-
+    // Card 3: Codec, Buffer & Test Signal
+    drawCard(20.0f, 296.0f, 820.0f, 148.0f);
     g.setColour(kTextMain);
     g.setFont(juce::FontOptions(13.0f, juce::Font::bold));
-    g.drawText("Codec & Audio Engine", 36, 246, 220, 20, juce::Justification::left);
+    g.drawText(tr("Кодек, буфер і тестовий сигнал"), 36, 304, 300, 20, juce::Justification::left);
 
     g.setColour(kTextDim);
     g.setFont(juce::FontOptions(11.0f));
-    g.drawText("Codec", 36, 270, 140, 14, juce::Justification::left);
-    g.drawText("Buffer / Packet", 204, 270, 110, 14, juce::Justification::left);
-    g.drawText("Jitter Buffer", 322, 270, 100, 14, juce::Justification::left);
-    g.drawText("Opus Bitrate", 434, 270, 100, 14, juce::Justification::left);
-    g.drawText("Trim Gain", 36, 320, 80, 14, juce::Justification::left);
+    g.drawText(tr("Кодек"), 36, 326, 178, 14, juce::Justification::left);
+    g.drawText(tr("Буфер / пакет"), 222, 326, 112, 14, juce::Justification::left);
+    g.drawText(tr("Jitter-буфер"), 342, 326, 108, 14, juce::Justification::left);
+    g.drawText(tr("Канали"), 458, 326, 96, 14, juce::Justification::left);
+    g.drawText(tr("Тестовий сигнал"), 562, 326, 262, 14, juce::Justification::left);
 
-    // Card 3: Live Meters & Telemetry
-    g.setColour(kBgPanel);
-    g.fillRoundedRectangle(20.0f, 388.0f, 680.0f, 116.0f, 10.0f);
-    g.setColour(kBorder);
-    g.drawRoundedRectangle(20.0f, 388.0f, 680.0f, 116.0f, 10.0f, 1.0f);
+    g.drawText(tr("Бітрейт Opus"), 36, 376, 104, 16, juce::Justification::left);
+    g.drawText(tr("Рівень FLAC"), 440, 376, 94, 16, juce::Justification::left);
+    g.drawText(tr("Trim"), 36, 412, 38, 16, juce::Justification::left);
+
+    // Card 4: Meters, Latency Breakdown & Live Diagnostics
+    drawCard(20.0f, 454.0f, 820.0f, 232.0f);
 
     auto drawMeter = [&](int y, float peak, float hold, const juce::String& label) {
         const float x = 58.0f;
-        const float mw = 560.0f;
+        const float mw = 688.0f;
         g.setColour(kTextMuted);
         g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
         g.drawText(label, 36, y - 2, 18, 16, juce::Justification::left);
@@ -393,7 +555,7 @@ void LanBridgeAudioProcessorEditor::paint(juce::Graphics& g) {
 
         const float db = peak > 0.0001f ? juce::jlimit(-60.0f, 6.0f, 20.0f * std::log10(peak)) : -60.0f;
         const float norm = juce::jlimit(0.0f, 1.0f, (db + 60.0f) / 60.0f);
-        const int segs = 48;
+        const int segs = 60;
         const float segW = mw / static_cast<float>(segs);
         const int activeSegs = static_cast<int>(std::round(norm * static_cast<float>(segs)));
 
@@ -413,70 +575,163 @@ void LanBridgeAudioProcessorEditor::paint(juce::Graphics& g) {
         g.setColour(peak >= 0.99f ? kRed : kTextMain);
         g.setFont(juce::FontOptions(11.0f));
         g.drawText(db <= -59.0f ? "-inf dB" : juce::String(db, 1) + " dB",
-                   624, y - 2, 62, 16, juce::Justification::right);
+                   752, y - 2, 72, 16, juce::Justification::right);
     };
 
-    drawMeter(404, displayPeakL_, holdPeakL_, "L");
-    drawMeter(424, displayPeakR_, holdPeakR_, "R");
+    drawMeter(470, displayPeakL_, holdPeakL_, "L");
+    drawMeter(490, displayPeakR_, holdPeakR_, "R");
 
     // Phase Correlation bar
     g.setColour(kTextMuted);
     g.setFont(juce::FontOptions(10.5f));
-    g.drawText("Phase", 36, 444, 38, 12, juce::Justification::left);
+    g.drawText(tr("Фаза"), 36, 509, 38, 12, juce::Justification::left);
     g.setColour(kBgRecess);
-    g.fillRoundedRectangle(76.0f, 447.0f, 542.0f, 6.0f, 2.0f);
+    g.fillRoundedRectangle(76.0f, 512.0f, 670.0f, 6.0f, 2.0f);
     g.setColour(kBorder);
-    g.fillRect(76.0f + 271.0f, 445.0f, 1.0f, 10.0f);
-    const float cx = 76.0f + ((juce::jlimit(-1.0f, 1.0f, displayCorr_) + 1.0f) * 0.5f) * 542.0f;
+    g.fillRect(76.0f + 335.0f, 510.0f, 1.0f, 10.0f);
+    const float cx = 76.0f + ((juce::jlimit(-1.0f, 1.0f, displayCorr_) + 1.0f) * 0.5f) * 670.0f;
     g.setColour(displayCorr_ < 0.0f ? kRed : kGreen);
-    g.fillRect(cx - 3.0f, 445.0f, 6.0f, 10.0f);
+    g.fillRect(cx - 3.0f, 510.0f, 6.0f, 10.0f);
     g.setColour(kTextMain);
-    g.drawText(juce::String(displayCorr_, 2), 624, 443, 62, 14, juce::Justification::right);
+    g.drawText(juce::String(displayCorr_, 2), 752, 508, 72, 14, juce::Justification::right);
+
+    // Latency Budget Stacked Bar
+    const auto m = processor_.getStreamMetrics();
+    g.setColour(kTextMain);
+    g.setFont(juce::FontOptions(11.5f, juce::Font::bold));
+    g.drawText(tr("Структура повної затримки"), 36, 531, 300, 16, juce::Justification::left);
+    g.setColour(kAccent);
+    g.drawText(juce::String(m.totalMs, 2) + tr(" мс"), 680, 531, 144, 16, juce::Justification::right);
+
+    const float barX = 36.0f;
+    const float barY = 550.0f;
+    const float barW = 788.0f;
+    const float barH = 10.0f;
+    g.setColour(kBgRecess);
+    g.fillRoundedRectangle(barX, barY, barW, barH, 4.0f);
+
+    const float denom = (std::max)(0.5f, m.totalMs);
+    const float wBuf = barW * (m.bufferMs / denom);
+    const float wCod = barW * (m.codecMs / denom);
+    const float wNet = barW * (m.networkMs / denom);
+    const float wJit = (std::max)(0.0f, barW - wBuf - wCod - wNet);
+
+    float curX = barX;
+    if (wBuf > 0.5f) { g.setColour(kAccent); g.fillRect(curX, barY, wBuf, barH); curX += wBuf; }
+    if (wCod > 0.5f) { g.setColour(kBlue);   g.fillRect(curX, barY, wCod, barH); curX += wCod; }
+    if (wNet > 0.5f) { g.setColour(kGreen);  g.fillRect(curX, barY, wNet, barH); curX += wNet; }
+    if (wJit > 0.5f) { g.setColour(kSlate);  g.fillRect(curX, barY, wJit, barH); }
+
+    g.setColour(kTextMuted);
+    g.setFont(juce::FontOptions(10.5f));
+    const juce::String legend =
+        tr("Буфер: ") + juce::String(m.bufferMs, 2) + tr(" мс   ·   ")
+        + tr("Кодек: ") + juce::String(m.codecMs, 2) + tr(" мс   ·   ")
+        + "LAN: " + juce::String(m.networkMs, 2) + tr(" мс   ·   ")
+        + "Jitter: " + juce::String(m.jitterMs, 2) + tr(" мс   ·   ")
+        + tr("Оцінка смуги: ") + juce::String(m.wireKbps / 1000.0f, 2) + tr(" Мбіт/с (")
+        + juce::String(static_cast<int>(std::round(m.packetsPerSec))) + tr(" пак./с)");
+    g.drawText(legend, 36, 563, 788, 16, juce::Justification::left);
+
+    // Live Diagnostics Box
+    g.setColour(kBgRecess);
+    g.fillRoundedRectangle(36.0f, 586.0f, 788.0f, 64.0f, 6.0f);
+    g.setColour(kBorder);
+    g.drawRoundedRectangle(36.0f, 586.0f, 788.0f, 64.0f, 6.0f, 1.0f);
+
+    auto drawDiag = [&](int y, const juce::Colour& c, const juce::String& text) {
+        g.setColour(c);
+        g.fillEllipse(48.0f, static_cast<float>(y + 4), 7.0f, 7.0f);
+        g.setFont(juce::FontOptions(11.0f));
+        g.drawText(text, 62, y, 750, 16, juce::Justification::left);
+    };
+
+    if (m.mtuSafe) {
+        drawDiag(593, kGreen, tr("UDP-пакет оптимальний: ") + juce::String(m.bytesPerPacket)
+            + tr(" Б (без фрагментації, ліміт MTU 1472 Б)."));
+    } else {
+        drawDiag(593, kRed, tr("ПОМИЛКА MTU: пакет ") + juce::String(m.bytesPerPacket)
+            + tr(" Б перевищує 1472 Б. Зменште буфер або оберіть FLAC / PCM16."));
+    }
+
+    if (m.opusRateWarning) {
+        drawDiag(611, kAccent, tr("УВАГА Opus: поточна частота хоста не 48 кГц — перемкніть на 48 кГц або оберіть PCM."));
+    } else if (m.requestedChannels > m.activeChannels) {
+        drawDiag(611, kAccent, tr("Канали: обрано ") + juce::String(m.requestedChannels)
+            + tr(" кан., але хост надає ") + juce::String(m.activeChannels) + tr(" кан. (працює без помилок у ")
+            + juce::String(m.activeChannels) + tr(" кан.)."));
+    } else {
+        const juce::String tName = processor_.getSelectedTransportMode() == 0
+            ? "Multicast"
+            : (processor_.getSelectedTransportMode() == 1 ? "Unicast" : "RTP / AES67");
+        drawDiag(611, kGreen, tr("Формат узгоджено: ") + juce::String(m.activeChannels)
+            + tr(" кан. · ") + juce::String(processor_.getCurrentSampleRate() / 1000.0, 1)
+            + tr(" кГц · ") + tName + tr(" · ")
+            + (processor_.transport.isEncryptionEnabled() ? tr("PSK увімкнено.") : tr("без шифрування.")));
+    }
+
+    if (m.asrcOff) {
+        drawDiag(629, kAccent, tr("УВАГА: ASRC вимкнено — на різних ПК через 20–40 хв можливі клацання буфера."));
+    } else {
+        drawDiag(629, kGreen, tr("ASRC увімкнено — автоматична компенсація дрейфу частот між ПК."));
+    }
 
     // Bottom live telemetry strip
     const int fifoPct = static_cast<int>(
         (static_cast<float>(processor_.transport.getFifoReadySamples())
          / static_cast<float>(processor_.transport.getFifoCapacitySamples())) * 100.0f);
     const juce::String telemetry =
-        "Pkts: " + juce::String(processor_.transport.getPacketsTransferred())
-        + " | " + juce::String(liveKbps_, 0) + " kbps"
-        + " | Lost: " + juce::String(processor_.transport.getDroppedPackets())
-        + " | Ign: " + juce::String(processor_.transport.getIgnoredPackets())
-        + " | KeyErr: " + juce::String(processor_.transport.getAuthFailedPackets())
+        tr("Пак.: ") + juce::String(processor_.transport.getPacketsTransferred())
+        + " | " + juce::String(liveKbps_, 0) + tr(" кбіт/с")
+        + " | " + tr("Втрач.: ") + juce::String(processor_.transport.getDroppedPackets())
+        + " | " + tr("Ігн.: ") + juce::String(processor_.transport.getIgnoredPackets())
+        + " | " + tr("Пом.PSK: ") + juce::String(processor_.transport.getAuthFailedPackets())
         + " | FIFO: " + juce::String(fifoPct) + "%"
-        + " | " + juce::String(processor_.getEstimatedLatencyMs(), 1) + " ms"
-        + " | " + juce::String(processor_.getCurrentSampleRate() / 1000.0, 1) + " kHz";
+        + " | " + juce::String(m.totalMs, 1) + tr(" мс")
+        + " | " + juce::String(processor_.getCurrentSampleRate() / 1000.0, 1) + tr(" кГц");
 
     g.setColour(kTextMuted);
     g.setFont(juce::FontOptions(11.0f));
-    g.drawText(telemetry, 36, 474, 650, 18, juce::Justification::left);
+    g.drawText(telemetry, 36, 658, 788, 18, juce::Justification::left);
 }
 
 void LanBridgeAudioProcessorEditor::resized() {
     // Header buttons
-    txButton_.setBounds(418, 13, 94, 30);
-    rxButton_.setBounds(518, 13, 94, 30);
-    startStopButton_.setBounds(620, 13, 80, 30);
+    txButton_.setBounds(518, 13, 118, 30);
+    rxButton_.setBounds(642, 13, 118, 30);
+    startStopButton_.setBounds(766, 13, 74, 30);
 
-    // Network row
-    hostEditor_.setBounds(36, 121, 186, 28);
-    portEditor_.setBounds(230, 121, 76, 28);
-    nameEditor_.setBounds(314, 121, 168, 28);
-    pskEditor_.setBounds(490, 121, 124, 28);
-    applyButton_.setBounds(622, 121, 62, 28);
-    discoveredBox_.setBounds(36, 176, 648, 28);
+    // Card 1: Scenario preset buttons
+    for (int i = 0; i < 4; ++i) {
+        presetButtons_[static_cast<size_t>(i)].setBounds(34 + i * 202, 79, 192, 30);
+    }
 
-    // Codec row
-    codecBox_.setBounds(36, 287, 160, 26);
-    bufferBox_.setBounds(204, 287, 110, 26);
-    jitterBox_.setBounds(322, 287, 102, 26);
-    bitrateSlider_.setBounds(434, 287, 250, 26);
+    // Card 2: Transport switcher + network inputs + discovery
+    transportButtons_[0].setBounds(36, 162, 102, 24);
+    transportButtons_[1].setBounds(144, 162, 102, 24);
+    transportButtons_[2].setBounds(252, 162, 114, 24);
 
-    // Gain + toggles row
-    gainSlider_.setBounds(36, 336, 212, 24);
-    muteButton_.setBounds(256, 336, 62, 24);
-    fecButton_.setBounds(322, 336, 84, 24);
-    asrcButton_.setBounds(410, 336, 90, 24);
-    dscpButton_.setBounds(504, 336, 86, 24);
-    discoveryButton_.setBounds(594, 336, 98, 24);
+    hostEditor_.setBounds(36, 207, 196, 26);
+    portEditor_.setBounds(240, 207, 76, 26);
+    nameEditor_.setBounds(324, 207, 206, 26);
+    pskEditor_.setBounds(538, 207, 182, 26);
+    applyButton_.setBounds(728, 207, 96, 26);
+    discoveredBox_.setBounds(36, 253, 788, 26);
+
+    // Card 3: Codec row + sliders + toggles
+    codecBox_.setBounds(36, 341, 178, 26);
+    bufferBox_.setBounds(222, 341, 112, 26);
+    jitterBox_.setBounds(342, 341, 108, 26);
+    channelsBox_.setBounds(458, 341, 96, 26);
+    testSignalBox_.setBounds(562, 341, 262, 26);
+
+    bitrateSlider_.setBounds(140, 372, 282, 24);
+    flacLevelSlider_.setBounds(534, 372, 290, 24);
+
+    gainSlider_.setBounds(76, 408, 254, 24);
+    muteButton_.setBounds(342, 408, 74, 24);
+    fecButton_.setBounds(420, 408, 96, 24);
+    asrcButton_.setBounds(520, 408, 74, 24);
+    dscpButton_.setBounds(598, 408, 96, 24);
+    discoveryButton_.setBounds(698, 408, 126, 24);
 }

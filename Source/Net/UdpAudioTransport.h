@@ -20,6 +20,7 @@ struct TransportConfig {
     bool enableDscpQoS = true;
     bool enableDiscovery = true;
     bool enableAsrc = true;
+    bool enableRtpAes67 = false;
     CodecSettings codec;
     juce::String psk;
 };
@@ -79,6 +80,7 @@ private:
     int jitterPackets_ = 2;
     bool enableDiscovery_ = true;
     bool enableAsrc_ = true;
+    bool enableRtpAes67_ = false;
     bool isSender_ = true;
 
     uint32_t sequence_ = 0;
