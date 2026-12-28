@@ -134,7 +134,7 @@ LanBridgeAudioProcessorEditor::LanBridgeAudioProcessorEditor(LanBridgeAudioProce
         tr("Opus Low-Delay")
     }, 1);
     codecBox_.onChange = [this] {
-        if (processor_.isStreamRunning()) processor_.startStream();
+        if (uiReady_ && processor_.isStreamRunning()) processor_.startStream();
     };
     addAndMakeVisible(codecBox_);
 
@@ -147,7 +147,7 @@ LanBridgeAudioProcessorEditor::LanBridgeAudioProcessorEditor(LanBridgeAudioProce
         tr("512 семпл.")
     }, 1);
     bufferBox_.onChange = [this] {
-        if (processor_.isStreamRunning()) processor_.startStream();
+        if (uiReady_ && processor_.isStreamRunning()) processor_.startStream();
     };
     addAndMakeVisible(bufferBox_);
 
@@ -161,14 +161,14 @@ LanBridgeAudioProcessorEditor::LanBridgeAudioProcessorEditor(LanBridgeAudioProce
         tr("6 пак.")
     }, 1);
     jitterBox_.onChange = [this] {
-        if (processor_.isStreamRunning()) processor_.startStream();
+        if (uiReady_ && processor_.isStreamRunning()) processor_.startStream();
     };
     addAndMakeVisible(jitterBox_);
 
     styleDarkCombo(channelsBox_);
     channelsBox_.addItemList({ tr("1 кан."), tr("2 кан."), tr("4 кан.") }, 1);
     channelsBox_.onChange = [this] {
-        if (processor_.isStreamRunning()) processor_.startStream();
+        if (uiReady_ && processor_.isStreamRunning()) processor_.startStream();
     };
     addAndMakeVisible(channelsBox_);
 
@@ -182,13 +182,13 @@ LanBridgeAudioProcessorEditor::LanBridgeAudioProcessorEditor(LanBridgeAudioProce
 
     styleSlider(bitrateSlider_, tr(" кбіт/с"), 82);
     bitrateSlider_.onDragEnd = [this] {
-        if (processor_.isStreamRunning()) processor_.startStream();
+        if (uiReady_ && processor_.isStreamRunning()) processor_.startStream();
     };
     addAndMakeVisible(bitrateSlider_);
 
     styleSlider(flacLevelSlider_, tr(" рів."), 68);
     flacLevelSlider_.onDragEnd = [this] {
-        if (processor_.isStreamRunning()) processor_.startStream();
+        if (uiReady_ && processor_.isStreamRunning()) processor_.startStream();
     };
     addAndMakeVisible(flacLevelSlider_);
 
@@ -207,10 +207,10 @@ LanBridgeAudioProcessorEditor::LanBridgeAudioProcessorEditor(LanBridgeAudioProce
     styleToggle(dscpButton_);
     styleToggle(discoveryButton_);
 
-    fecButton_.onClick = [this] { if (processor_.isStreamRunning()) processor_.startStream(); };
-    asrcButton_.onClick = [this] { if (processor_.isStreamRunning()) processor_.startStream(); };
-    dscpButton_.onClick = [this] { if (processor_.isStreamRunning()) processor_.startStream(); };
-    discoveryButton_.onClick = [this] { if (processor_.isStreamRunning()) processor_.startStream(); };
+    fecButton_.onClick = [this] { if (uiReady_ && processor_.isStreamRunning()) processor_.startStream(); };
+    asrcButton_.onClick = [this] { if (uiReady_ && processor_.isStreamRunning()) processor_.startStream(); };
+    dscpButton_.onClick = [this] { if (uiReady_ && processor_.isStreamRunning()) processor_.startStream(); };
+    discoveryButton_.onClick = [this] { if (uiReady_ && processor_.isStreamRunning()) processor_.startStream(); };
 
     addAndMakeVisible(muteButton_);
     addAndMakeVisible(fecButton_);
@@ -233,6 +233,7 @@ LanBridgeAudioProcessorEditor::LanBridgeAudioProcessorEditor(LanBridgeAudioProce
     dscpAttach_       = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "dscp", dscpButton_);
     discoveryAttach_  = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "discovery", discoveryButton_);
 
+    uiReady_ = true;
     startTimerHz(30);
 }
 
@@ -305,28 +306,27 @@ void LanBridgeAudioProcessorEditor::setTransportMode(int transportIdx) {
 }
 
 void LanBridgeAudioProcessorEditor::handlePresetClick(int presetIndex) {
-    processor_.applyPreset(presetIndex);
     const juce::String curHost = hostEditor_.getText().trim();
     const bool isCurMulti = curHost.startsWith("239.") || curHost.startsWith("224.");
     if (presetIndex == 2 && isCurMulti) {
         hostEditor_.setText("192.168.1.50", juce::dontSendNotification);
         hostEditor_.repaint();
-        processor_.applyNetworkSettings(
-            hostEditor_.getText(),
-            portEditor_.getText().getIntValue(),
-            nameEditor_.getText(),
-            pskEditor_.getText()
-        );
     } else if (presetIndex != 2 && !isCurMulti) {
         hostEditor_.setText("239.255.10.10", juce::dontSendNotification);
         hostEditor_.repaint();
-        processor_.applyNetworkSettings(
-            hostEditor_.getText(),
-            portEditor_.getText().getIntValue(),
-            nameEditor_.getText(),
-            pskEditor_.getText()
-        );
     }
+
+    // Suppress attachment-driven onChange restarts so transport restarts only once
+    uiReady_ = false;
+    processor_.applyPreset(presetIndex, false);
+    uiReady_ = true;
+
+    processor_.applyNetworkSettings(
+        hostEditor_.getText(),
+        portEditor_.getText().getIntValue() > 0 ? portEditor_.getText().getIntValue() : 49160,
+        nameEditor_.getText(),
+        pskEditor_.getText()
+    );
 
     const char* names[4] = {
         "Пресет: Кабель 1 Gbps",
@@ -340,6 +340,7 @@ void LanBridgeAudioProcessorEditor::handlePresetClick(int presetIndex) {
 }
 
 void LanBridgeAudioProcessorEditor::applyNetworkFromUi() {
+    localIpText_ = LanBridgeAudioProcessor::getLocalIpSummary();
     const int port = juce::jlimit(1024, 65535, portEditor_.getText().getIntValue() > 0
                                                ? portEditor_.getText().getIntValue()
                                                : 49160);
@@ -684,10 +685,11 @@ void LanBridgeAudioProcessorEditor::paint(juce::Graphics& g) {
         tr("Пак.: ") + juce::String(processor_.transport.getPacketsTransferred())
         + " | " + juce::String(liveKbps_, 0) + tr(" кбіт/с")
         + " | " + tr("Втрач.: ") + juce::String(processor_.transport.getDroppedPackets())
+        + " | " + tr("Перест.: ") + juce::String(processor_.transport.getReorderedPackets())
         + " | " + tr("Ігн.: ") + juce::String(processor_.transport.getIgnoredPackets())
         + " | " + tr("Пом.PSK: ") + juce::String(processor_.transport.getAuthFailedPackets())
         + " | FIFO: " + juce::String(fifoPct) + "%"
-        + " | " + juce::String(m.totalMs, 1) + tr(" мс")
+        + " | " + juce::String(processor_.transport.getActiveFramesPerPacket()) + " smp"
         + " | " + juce::String(processor_.getCurrentSampleRate() / 1000.0, 1) + tr(" кГц");
 
     g.setColour(kTextMuted);

@@ -79,8 +79,10 @@ static_assert(sizeof(DiscoveryBeacon) == 68, "DiscoveryBeacon must be 68 bytes")
 inline bool isHeaderValid(const FrameHeader& hdr) noexcept {
     return hdr.magic == kMagic
         && hdr.version == kProtocolVersion
-        && hdr.channels >= 1 && hdr.channels <= 8
-        && hdr.payloadBytes <= kMaxUdpPayload;
+        && hdr.channels >= 1 && hdr.channels <= 4
+        && hdr.sampleRate >= 8000 && hdr.sampleRate <= 192000
+        && hdr.numFrames >= 1 && hdr.numFrames <= 1024
+        && hdr.payloadBytes <= (kMaxUdpPayload + 16);
 }
 
 } // namespace lanbridge

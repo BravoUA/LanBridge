@@ -1,6 +1,7 @@
 #pragma once
 #include "LanProtocol.h"
 #include <juce_core/juce_core.h>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -47,8 +48,11 @@ public:
             }
         }
 
-        juce::DatagramSocket sock(true);
-        sock.write("255.255.255.255", kDiscoveryPort, &beacon, sizeof(beacon));
+        if (!txSock_) {
+            txSock_ = std::make_unique<juce::DatagramSocket>(true);
+            txSock_->bindToPort(0);
+        }
+        txSock_->write("255.255.255.255", kDiscoveryPort, &beacon, sizeof(beacon));
     }
 
     void poll(juce::DatagramSocket& rxSock) {
@@ -106,6 +110,7 @@ public:
 private:
     mutable std::mutex mutex_;
     std::vector<DiscoveredStream> streams_;
+    std::unique_ptr<juce::DatagramSocket> txSock_;
 };
 
 } // namespace lanbridge

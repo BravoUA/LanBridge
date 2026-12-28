@@ -52,7 +52,7 @@ public:
     // Live UI actions (thread-safe)
     void applyNetworkSettings(const juce::String& host, int port,
                               const juce::String& streamName, const juce::String& psk);
-    void applyPreset(int presetIndex);
+    void applyPreset(int presetIndex, bool restartIfRunning = true);
     void startStream();
     void stopStream();
     bool isStreamRunning() const noexcept { return transport.isRunning(); }

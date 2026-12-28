@@ -273,6 +273,15 @@ static void lanb_rx_loop(struct lanbridge_source *ctx) {
         uint32_t frames = hdr.num_frames;
         if (frames == 0 || frames > 1024) continue;
 
+        /* Suppress duplicate / stale packets (e.g. multi-NIC multicast delivery),
+         * but resync cleanly when a sender restarts from sequence 0..3. */
+        if (ctx->has_last_seq) {
+            int32_t seq_diff = (int32_t)(hdr.sequence - ctx->last_seq);
+            bool tx_restart = (hdr.sequence < 4 && ctx->last_seq > 16);
+            if (seq_diff <= 0 && seq_diff > -64 && !tx_restart)
+                continue;
+        }
+
 #if defined(LANBRIDGE_HAS_OPUS)
         if (hdr.codec == 3 && ctx->has_last_seq && hdr.sequence > ctx->last_seq + 1
             && ctx->opus_dec && ctx->opus_rate == hdr.sample_rate && ctx->opus_ch == hdr.channels) {
@@ -420,6 +429,9 @@ static void lanb_start_worker(struct lanbridge_source *ctx) {
 
     int reuse = 1;
     setsockopt(ctx->sock, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof(reuse));
+
+    int rcvbuf = 262144;
+    setsockopt(ctx->sock, SOL_SOCKET, SO_RCVBUF, (const char *)&rcvbuf, sizeof(rcvbuf));
 
 #ifdef _WIN32
     DWORD timeout_ms = 200;

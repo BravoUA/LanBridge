@@ -224,7 +224,7 @@ void LanBridgeAudioProcessor::applyNetworkSettings(const juce::String& host, int
     }
 }
 
-void LanBridgeAudioProcessor::applyPreset(int presetIndex) {
+void LanBridgeAudioProcessor::applyPreset(int presetIndex, bool restartIfRunning) {
     auto setChoice = [this](const juce::String& id, int idx) {
         if (auto* param = dynamic_cast<juce::RangedAudioParameter*>(apvts.getParameter(id))) {
             param->beginChangeGesture();
@@ -294,7 +294,7 @@ void LanBridgeAudioProcessor::applyPreset(int presetIndex) {
             break;
     }
 
-    if (wantRunning_.load(std::memory_order_relaxed)) {
+    if (restartIfRunning && wantRunning_.load(std::memory_order_relaxed)) {
         startStream();
     }
 }
@@ -315,7 +315,8 @@ void LanBridgeAudioProcessor::stopStream() {
 }
 
 void LanBridgeAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
-    const int maxChannels = juce::jmax(2, juce::jmin(4, getTotalNumInputChannels()));
+    const int hostCh = getTotalNumInputChannels() > 0 ? getTotalNumInputChannels() : getTotalNumOutputChannels();
+    const int maxChannels = juce::jlimit(1, 4, hostCh);
     currentSampleRate_.store(sampleRate, std::memory_order_relaxed);
     currentChannels_.store(maxChannels, std::memory_order_relaxed);
     interleavedScratch_.assign(static_cast<size_t>((std::max)(64, samplesPerBlock) * 4 * 4), 0.0f);
@@ -391,37 +392,49 @@ void LanBridgeAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juc
     double sumLR = 0.0, sumLL = 0.0, sumRR = 0.0;
 
     if (isTx) {
+        const bool txActive = transport.isRunning() && transport.isSender();
+        const int txCh = juce::jlimit(1, juce::jmin(4, numChannels),
+                                      txActive ? transport.getActiveTxChannels() : getSelectedChannels());
+        const size_t txNeeded = static_cast<size_t>(numSamples * txCh);
+        if (interleavedScratch_.size() < txNeeded)
+            return;
+
         for (int s = 0; s < numSamples; ++s) {
             float l = 0.0f, r = 0.0f;
-            for (int ch = 0; ch < activeCh; ++ch) {
+            for (int ch = 0; ch < txCh; ++ch) {
                 const float raw = testMode > 0
                     ? nextTestSample(ch, testMode, sr)
                     : buffer.getSample(ch, s);
                 const float v = muted ? 0.0f : raw * gainLinear;
-                interleavedScratch_[static_cast<size_t>(s * activeCh + ch)] = v;
+                interleavedScratch_[static_cast<size_t>(s * txCh + ch)] = v;
                 if (ch == 0) { l = v; peakL = juce::jmax(peakL, std::abs(v)); }
                 if (ch == 1) { r = v; peakR = juce::jmax(peakR, std::abs(v)); }
             }
-            if (activeCh == 1) { r = l; peakR = peakL; }
+            if (txCh == 1) { r = l; peakR = peakL; }
             sumLR += static_cast<double>(l) * r;
             sumLL += static_cast<double>(l) * l;
             sumRR += static_cast<double>(r) * r;
         }
-        if (transport.isRunning() && transport.isSender())
-            transport.pushAudioInterleaved(interleavedScratch_.data(), numSamples, activeCh);
+        if (txActive && transport.getActiveTxChannels() == txCh)
+            transport.pushAudioInterleaved(interleavedScratch_.data(), numSamples, txCh);
     } else {
+        const int rxCh = juce::jlimit(1, 4, transport.getLastRxChannels());
+        const size_t rxNeeded = static_cast<size_t>(numSamples * rxCh);
+        if (interleavedScratch_.size() < rxNeeded)
+            return;
+
         if (transport.isRunning() && !transport.isSender())
-            transport.pullAudioInterleaved(interleavedScratch_.data(), numSamples, activeCh);
+            transport.pullAudioInterleaved(interleavedScratch_.data(), numSamples, rxCh);
         else
-            std::fill_n(interleavedScratch_.begin(), needed, 0.0f);
+            std::fill_n(interleavedScratch_.begin(), rxNeeded, 0.0f);
 
         for (int s = 0; s < numSamples; ++s) {
             float l = 0.0f, r = 0.0f;
             for (int ch = 0; ch < numChannels; ++ch) {
-                const int srcCh = ch < activeCh ? ch : 0;
+                const int srcCh = ch < rxCh ? ch : (rxCh == 1 ? 0 : ch % rxCh);
                 const float raw = testMode > 0
                     ? nextTestSample(ch, testMode, sr)
-                    : interleavedScratch_[static_cast<size_t>(s * activeCh + srcCh)];
+                    : interleavedScratch_[static_cast<size_t>(s * rxCh + srcCh)];
                 const float v = muted ? 0.0f : raw * gainLinear;
                 buffer.setSample(ch, s, v);
                 if (ch == 0) { l = v; peakL = juce::jmax(peakL, std::abs(v)); }

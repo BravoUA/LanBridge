@@ -144,7 +144,7 @@ if(BUILD_OBS_PLUGIN)
             $<$<BOOL:${ENABLE_FLAC}>:FLAC>
         )
         if(WIN32)
-            target_link_libraries(obs-lanbridge PRIVATE ws2_32)
+            target_link_libraries(obs-lanbridge PRIVATE ws2_32 iphlpapi)
         endif()
         message(STATUS "Building native OBS plugin target: obs-lanbridge")
     else()
