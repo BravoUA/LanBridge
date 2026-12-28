@@ -36,6 +36,17 @@ export async function downloadProjectZip(config: PluginConfig): Promise<void> {
 
   root.file('LICENSE', licenseText);
 
+  try {
+    const logoResp = await fetch('/lanbridge-logo.png');
+    if (logoResp.ok) {
+      const logoBytes = await logoResp.arrayBuffer();
+      root.file('Assets/LanBridgeIcon.png', logoBytes);
+      root.file('obs-lanbridge/assets/lanbridge-logo.png', logoBytes);
+    }
+  } catch {
+    // Non-fatal if logo asset cannot be fetched offline
+  }
+
   const blob = await zip.generateAsync({ type: 'blob' });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');

@@ -61,6 +61,14 @@ if(ENABLE_FLAC)
     FetchContent_MakeAvailable(flac)
 endif()
 
+set(LANBRIDGE_ICON_ARGS "")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Assets/LanBridgeIcon.png")
+    set(LANBRIDGE_ICON_ARGS
+        ICON_BIG "${CMAKE_CURRENT_SOURCE_DIR}/Assets/LanBridgeIcon.png"
+        ICON_SMALL "${CMAKE_CURRENT_SOURCE_DIR}/Assets/LanBridgeIcon.png"
+    )
+endif()
+
 juce_add_plugin(LanBridge
     COMPANY_NAME "OpenAudio"
     BUNDLE_ID "org.openaudio.lanbridge"
@@ -74,6 +82,7 @@ juce_add_plugin(LanBridge
     PLUGIN_CODE LanB
     FORMATS VST3 AU Standalone
     PRODUCT_NAME "LanBridge"
+    ${LANBRIDGE_ICON_ARGS}
 )
 
 clap_juce_extensions_plugin(TARGET LanBridge

@@ -95,6 +95,7 @@ private:
     int64_t prevRateMs_ = 0;
     float liveKbps_ = 0.0f;
     bool uiReady_ = false;
+    juce::Image logoImage_;
     std::vector<lanbridge::DiscoveredStream> lastStreams_;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(LanBridgeAudioProcessorEditor)

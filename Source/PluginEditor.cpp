@@ -1,4 +1,5 @@
 #include "PluginEditor.h"
+#include "Assets/LanBridgeLogo.h"
 #include <cmath>
 
 namespace {
@@ -26,6 +27,10 @@ LanBridgeAudioProcessorEditor::LanBridgeAudioProcessorEditor(LanBridgeAudioProce
 
     localIpText_ = LanBridgeAudioProcessor::getLocalIpSummary();
     prevRateMs_ = juce::Time::currentTimeMillis();
+    logoImage_ = juce::ImageCache::getFromMemory(
+        lanbridge::assets::kLogoPng,
+        static_cast<int>(lanbridge::assets::kLogoPngSize)
+    );
 
     // Header buttons
     txButton_.setButtonText(tr("TX Передавач"));
@@ -514,9 +519,22 @@ void LanBridgeAudioProcessorEditor::paint(juce::Graphics& g) {
     g.setColour(kBorder);
     g.drawHorizontalLine(56, 0.0f, static_cast<float>(getWidth()));
 
+    int titleX = 20;
+    if (logoImage_.isValid()) {
+        juce::Graphics::ScopedSaveState ss(g);
+        juce::Path clip;
+        clip.addRoundedRectangle(20.0f, 10.0f, 36.0f, 36.0f, 7.0f);
+        g.reduceClipRegion(clip);
+        g.drawImage(logoImage_, 20.0f, 10.0f, 36.0f, 36.0f,
+                    0, 0, logoImage_.getWidth(), logoImage_.getHeight());
+        g.setColour(kBorder);
+        g.drawRoundedRectangle(20.0f, 10.0f, 36.0f, 36.0f, 7.0f, 1.0f);
+        titleX = 64;
+    }
+
     g.setColour(kTextMain);
     g.setFont(juce::FontOptions(20.0f, juce::Font::bold));
-    g.drawText("LanBridge", 20, 9, 160, 24, juce::Justification::left);
+    g.drawText("LanBridge", titleX, 9, 160, 24, juce::Justification::left);
 
     const bool running = processor_.isStreamRunning();
     const bool isTx = processor_.apvts.getRawParameterValue("mode")->load() < 0.5f;
@@ -535,7 +553,7 @@ void LanBridgeAudioProcessorEditor::paint(juce::Graphics& g) {
         ? modePrefix + idBadge + encBadge + (isTx ? "] -> " : "] <- ")
             + processor_.transport.getActiveHost() + ":" + juce::String(processor_.transport.getActivePort())
         : tr("ЗУПИНЕНО");
-    g.drawText(statusText, 20, 33, 486, 16, juce::Justification::left);
+    g.drawText(statusText, titleX, 33, 506 - titleX, 16, juce::Justification::left);
 
     // Card 1: Scenario Presets
     drawCard(20.0f, 68.0f, 820.0f, 52.0f);

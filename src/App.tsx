@@ -91,13 +91,19 @@ export default function App() {
       {/* Top Bar Contract: exactly 3 zones separated by gap-8 */}
       <header className="sticky top-0 z-30 bg-[#0f1115]/95 backdrop-blur border-b border-[#262b36]">
         <div className="max-w-[1360px] mx-auto px-5 sm:px-8 h-16 flex items-center justify-between gap-8">
-          {/* Zone 1: Single text wordmark */}
+          {/* Zone 1: Brand emblem + wordmark */}
           <button
             type="button"
             onClick={() => setActiveTab('workbench')}
-            className="text-lg font-bold tracking-tight text-[#e6e9ef] whitespace-nowrap shrink-0 cursor-pointer"
+            className="flex items-center gap-2.5 text-lg font-bold tracking-tight text-[#e6e9ef] whitespace-nowrap shrink-0 cursor-pointer"
           >
-            LanBridge
+            <img
+              src="/lanbridge-logo.png"
+              alt="LanBridge logo"
+              referrerPolicy="no-referrer"
+              className="w-8 h-8 rounded-lg object-cover border border-[#262b36]"
+            />
+            <span>LanBridge</span>
           </button>
 
           {/* Zone 2: 4 concise single-line nav links */}
