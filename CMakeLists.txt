@@ -84,6 +84,7 @@ clap_juce_extensions_plugin(TARGET LanBridge
 target_sources(LanBridge PRIVATE
     Source/PluginProcessor.cpp
     Source/PluginEditor.cpp
+    Source/Audio/SystemAudioCapture.cpp
     Source/Codec/AudioCodec.cpp
     Source/Net/UdpAudioTransport.cpp
 )
@@ -119,7 +120,7 @@ target_link_libraries(LanBridge
 )
 
 if(WIN32)
-    target_link_libraries(LanBridge PRIVATE ws2_32)
+    target_link_libraries(LanBridge PRIVATE ws2_32 ole32 uuid)
 endif()
 
 if(MSVC)

@@ -31,7 +31,7 @@ bool UdpAudioTransport::isMulticastIp(const juce::String& ip) {
 }
 
 int UdpAudioTransport::computeEffectiveTxFrames(const TransportConfig& cfg) noexcept {
-    int requested = (std::max)(32, (std::min)(512, cfg.framesPerPacket));
+    int requested = (std::max)(32, (std::min)(1024, cfg.framesPerPacket));
     const int ch = (std::max)(1, (std::min)(4, static_cast<int>(cfg.codec.channels)));
 
     if (cfg.codec.codec == CodecId::Opus) {
@@ -40,13 +40,24 @@ int UdpAudioTransport::computeEffectiveTxFrames(const TransportConfig& cfg) noex
             return opusFrames;
     }
 
-    // Clamp PCM/FLAC chunk size strictly inside MTU-safe payload (leaving room for PSK auth tag)
-    const int bytesPerFrame = (cfg.codec.codec == CodecId::PCM16 ? 2 : 3) * ch;
+    // Clamp frame count strictly inside MTU-safe payload (leaving room for PSK auth tag)
     const size_t maxPlain = cfg.psk.trim().isNotEmpty()
         ? (kMaxUdpPayload - PacketCipher::kTagBytes)
         : kMaxUdpPayload;
-    const int maxSafeFrames = (std::max)(32, static_cast<int>(maxPlain) / (std::max)(1, bytesPerFrame));
-    return (std::min)(requested, maxSafeFrames);
+
+    int maxSafeFrames = 32;
+    if (cfg.codec.codec == CodecId::Adpcm) {
+        const size_t headerBytes = static_cast<size_t>(ch) * 4;
+        const size_t availBytes = maxPlain > headerBytes ? (maxPlain - headerBytes) : 0;
+        const size_t availNibbles = availBytes * 2;
+        maxSafeFrames = (std::max)(32, static_cast<int>(availNibbles / static_cast<size_t>(ch)) + 1);
+    } else if (cfg.codec.codec == CodecId::MuLaw) {
+        maxSafeFrames = (std::max)(32, static_cast<int>(maxPlain) / (std::max)(1, ch));
+    } else {
+        const int bytesPerFrame = (cfg.codec.codec == CodecId::PCM16 ? 2 : 3) * ch;
+        maxSafeFrames = (std::max)(32, static_cast<int>(maxPlain) / (std::max)(1, bytesPerFrame));
+    }
+    return (std::min)(requested, (std::min)(1024, maxSafeFrames));
 }
 
 void UdpAudioTransport::resetJitterBuffer() noexcept {
@@ -54,6 +65,7 @@ void UdpAudioTransport::resetJitterBuffer() noexcept {
     jitterPrimed_ = false;
     hasRxSeq_ = false;
     nextPlaySeq_ = 0;
+    highestRxSeq_ = 0;
     jitterCount_ = 0;
 }
 
@@ -64,7 +76,7 @@ void UdpAudioTransport::startSender(const TransportConfig& cfg) {
     streamId_.store(hashStreamName(streamName_.toRawUTF8()), std::memory_order_relaxed);
     activePort_ = cfg.port;
     framesPerPacket_ = computeEffectiveTxFrames(cfg);
-    jitterPackets_ = (std::max)(0, (std::min)(8, cfg.jitterPackets));
+    jitterPackets_ = (std::max)(0, (std::min)(16, cfg.jitterPackets));
     enableDiscovery_ = cfg.enableDiscovery;
     enableAsrc_ = cfg.enableAsrc;
     enableRtpAes67_ = cfg.enableRtpAes67;
@@ -166,8 +178,8 @@ void UdpAudioTransport::startReceiver(const TransportConfig& cfg) {
     streamName_ = cfg.streamName.trim(); // Empty or "*" accepts any stream
     streamId_.store(hashStreamName(streamName_.toRawUTF8()), std::memory_order_relaxed);
     activePort_ = cfg.port;
-    framesPerPacket_ = (std::max)(32, (std::min)(512, cfg.framesPerPacket));
-    jitterPackets_ = (std::max)(0, (std::min)(8, cfg.jitterPackets));
+    framesPerPacket_ = (std::max)(32, (std::min)(1024, cfg.framesPerPacket));
+    jitterPackets_ = (std::max)(0, (std::min)(16, cfg.jitterPackets));
     enableDiscovery_ = cfg.enableDiscovery;
     enableAsrc_ = cfg.enableAsrc;
     enableRtpAes67_ = cfg.enableRtpAes67;
@@ -504,22 +516,29 @@ void UdpAudioTransport::run() {
             if (!hasRxSeq_) {
                 hasRxSeq_ = true;
                 nextPlaySeq_ = hdr.sequence;
+                highestRxSeq_ = hdr.sequence;
                 jitterPrimed_ = false;
                 jitterCount_ = 0;
             }
 
             const int32_t delta = static_cast<int32_t>(hdr.sequence - nextPlaySeq_);
+            const bool txRestart = (hdr.sequence < 4 && nextPlaySeq_ > 16);
             // Resync cleanly on sender restart or massive jump
-            if (delta < -64 || delta > 64) {
+            if (delta < -64 || delta > 64 || txRestart) {
                 resetJitterBuffer();
                 hasRxSeq_ = true;
                 nextPlaySeq_ = hdr.sequence;
+                highestRxSeq_ = hdr.sequence;
             } else if (delta < 0) {
                 // Late or duplicate packet (already played or superseded)
                 continue;
             }
 
-            // If packet arrives beyond the 16-slot ring horizon, advance playout to make room
+            const bool isTrulyOutOfOrder = static_cast<int32_t>(hdr.sequence - highestRxSeq_) < 0;
+            if (!isTrulyOutOfOrder)
+                highestRxSeq_ = hdr.sequence;
+
+            // If packet arrives beyond the jitter ring horizon, advance playout to make room
             while (static_cast<int32_t>(hdr.sequence - nextPlaySeq_) >= static_cast<int32_t>(kJitterSlots)) {
                 auto& head = jitterRing_[static_cast<size_t>(nextPlaySeq_) % kJitterSlots];
                 if (head.valid && head.seq == nextPlaySeq_) {
@@ -536,7 +555,7 @@ void UdpAudioTransport::run() {
             if (slot.valid && slot.seq == hdr.sequence)
                 continue; // duplicate packet
 
-            if (delta > 0)
+            if (isTrulyOutOfOrder)
                 reorderedPackets_.fetch_add(1, std::memory_order_relaxed);
 
             if (payloadLen > slot.payload.size()) continue;

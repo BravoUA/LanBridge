@@ -84,7 +84,7 @@ private:
     static int computeEffectiveTxFrames(const TransportConfig& cfg) noexcept;
 
     static constexpr int kRingCapacitySamples = 48000;
-    static constexpr size_t kJitterSlots = 16;
+    static constexpr size_t kJitterSlots = 24;
 
     juce::AbstractFifo fifo_ { kRingCapacitySamples };
     std::vector<float> ringBuffer_;
@@ -100,6 +100,7 @@ private:
     bool jitterPrimed_ = false;
     bool hasRxSeq_ = false;
     uint32_t nextPlaySeq_ = 0;
+    uint32_t highestRxSeq_ = 0;
     int jitterCount_ = 0;
     uint32_t lastPlayoutRate_ = 48000;
     uint8_t lastPlayoutCh_ = 2;

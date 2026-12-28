@@ -14,8 +14,10 @@ static constexpr uint16_t kMaxUdpPayload = 1436; // MTU-safe with 28-byte header
 enum class CodecId : uint8_t {
     PCM24 = 0, // Uncompressed 24-bit signed int (Lossless)
     PCM16 = 1, // Uncompressed 16-bit signed int (Lossless)
-    FLAC  = 2, // Low-latency streaming libFLAC (Lossless compressed)
-    Opus  = 3, // Restricted low-delay Opus with FEC/PLC
+    FLAC  = 2, // Low-latency streaming (currently emits lossless PCM24 for cross-plugin compatibility)
+    Opus  = 3, // Restricted low-delay Opus with FEC/PLC (8/12/16/24/48 kHz)
+    Adpcm = 4, // Fast packet-independent IMA-ADPCM 4:1 (~355 kbps stereo @ 44.1 kHz)
+    MuLaw = 5, // Fast ITU-T G.711 mu-law 8-bit (~706 kbps stereo @ 44.1 kHz)
 };
 
 enum class PacketFlags : uint8_t {

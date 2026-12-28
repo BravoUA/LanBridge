@@ -1,6 +1,7 @@
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "Net/UdpAudioTransport.h"
+#include "Audio/SystemAudioCapture.h"
 #include <array>
 #include <atomic>
 #include <mutex>
@@ -56,13 +57,17 @@ public:
     void startStream();
     void stopStream();
     bool isStreamRunning() const noexcept { return transport.isRunning(); }
+    bool isStandaloneApp() const noexcept { return wrapperType == wrapperType_Standalone; }
+    bool isSystemAudioSupported() const noexcept { return lanbridge::SystemAudioCapture::isSupported(); }
+    bool isSystemAudioActive() const noexcept { return systemCaptureStreaming_.load(std::memory_order_relaxed); }
+    juce::String getSystemAudioError() const { return systemCapture_.getLastError(); }
 
     juce::String getTargetHost() const;
     int getTargetPort() const;
     juce::String getStreamName() const;
     juce::String getPskKey() const;
-    double getCurrentSampleRate() const noexcept { return currentSampleRate_.load(std::memory_order_relaxed); }
-    int getHostChannels() const noexcept { return currentChannels_.load(std::memory_order_relaxed); }
+    double getCurrentSampleRate() const noexcept;
+    int getHostChannels() const noexcept;
     int getSelectedBufferSamples() const;
     int getSelectedJitterPackets() const;
     int getSelectedChannels() const;
@@ -92,6 +97,9 @@ private:
     std::atomic<double> currentSampleRate_ { 48000.0 };
     std::atomic<int> currentChannels_ { 2 };
     std::atomic<bool> wantRunning_ { true };
+    std::atomic<bool> systemCaptureStreaming_ { false };
+    lanbridge::SystemAudioCapture systemCapture_;
+    std::vector<float> sysAudioScratch_;
     std::vector<float> interleavedScratch_;
     double testPhase_ = 0.0;
     std::array<double, 4> chordPhases_ { 0.0, 0.0, 0.0, 0.0 };

@@ -19,6 +19,94 @@ static inline int16_t floatToInt16(float s) noexcept {
     return static_cast<int16_t>(std::lrintf(clamped * 32767.0f));
 }
 
+static constexpr int kImaIndexTable[16] = {
+    -1, -1, -1, -1, 2, 4, 6, 8,
+    -1, -1, -1, -1, 2, 4, 6, 8
+};
+
+static constexpr int kImaStepTable[89] = {
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17,
+    19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+    50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+    130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+    337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+    876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+    2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358,
+    5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+};
+
+static inline uint8_t imaEncodeSample(int16_t sample, int32_t& predictor, int& stepIdx) noexcept {
+    int diff = static_cast<int>(sample) - predictor;
+    uint8_t nibble = 0;
+    if (diff < 0) {
+        nibble = 8;
+        diff = -diff;
+    }
+    int step = kImaStepTable[stepIdx];
+    int vpdiff = step >> 3;
+    if (diff >= step) { nibble |= 4; diff -= step; vpdiff += step; }
+    step >>= 1;
+    if (diff >= step) { nibble |= 2; diff -= step; vpdiff += step; }
+    step >>= 1;
+    if (diff >= step) { nibble |= 1; vpdiff += step; }
+
+    if (nibble & 8) predictor -= vpdiff;
+    else            predictor += vpdiff;
+    if (predictor > 32767) predictor = 32767;
+    if (predictor < -32768) predictor = -32768;
+
+    stepIdx += kImaIndexTable[nibble & 0x0F];
+    if (stepIdx < 0) stepIdx = 0;
+    if (stepIdx > 88) stepIdx = 88;
+    return nibble;
+}
+
+static inline int16_t imaDecodeSample(uint8_t nibble, int32_t& predictor, int& stepIdx) noexcept {
+    int step = kImaStepTable[stepIdx];
+    int vpdiff = step >> 3;
+    if (nibble & 4) vpdiff += step;
+    if (nibble & 2) vpdiff += (step >> 1);
+    if (nibble & 1) vpdiff += (step >> 2);
+
+    if (nibble & 8) predictor -= vpdiff;
+    else            predictor += vpdiff;
+    if (predictor > 32767) predictor = 32767;
+    if (predictor < -32768) predictor = -32768;
+
+    stepIdx += kImaIndexTable[nibble & 0x0F];
+    if (stepIdx < 0) stepIdx = 0;
+    if (stepIdx > 88) stepIdx = 88;
+    return static_cast<int16_t>(predictor);
+}
+
+static inline uint8_t linearToMuLaw(int16_t sample) noexcept {
+    static constexpr int kBias = 0x84;
+    static constexpr int kClip = 32635;
+    int s = sample;
+    uint8_t sign = 0;
+    if (s < 0) {
+        sign = 0x80;
+        s = -s;
+    }
+    if (s > kClip) s = kClip;
+    s += kBias;
+
+    int exponent = 7;
+    for (int mask = 0x4000; (s & mask) == 0 && exponent > 0; mask >>= 1) {
+        --exponent;
+    }
+    const int mantissa = (s >> (exponent + 3)) & 0x0F;
+    return static_cast<uint8_t>(~(sign | (exponent << 4) | mantissa));
+}
+
+static inline int16_t muLawToLinear(uint8_t uval) noexcept {
+    static constexpr int kBias = 0x84;
+    uval = static_cast<uint8_t>(~uval);
+    const int t = (((uval & 0x0F) << 3) + kBias) << ((uval & 0x70) >> 4);
+    return static_cast<int16_t>((uval & 0x80) ? (kBias - t) : (t - kBias));
+}
+
 static inline bool isOpusSampleRate(uint32_t sr) noexcept {
     return sr == 8000 || sr == 12000 || sr == 16000 || sr == 24000 || sr == 48000;
 }
@@ -57,6 +145,7 @@ bool AudioCodec::configure(const CodecSettings& settings) {
     releaseHandles();
     current_ = settings;
     current_.channels = static_cast<uint8_t>((std::max)(1, (std::min)(4, static_cast<int>(settings.channels))));
+    for (int c = 0; c < 4; ++c) adpcmPrevStep_[c] = 0;
 
 #if defined(LANBRIDGE_HAS_OPUS)
     if (settings.codec == CodecId::Opus && isOpusSampleRate(settings.sampleRate)) {
@@ -104,6 +193,52 @@ size_t AudioCodec::encode(const float* interleaved, int numFrames,
             dst[i * 2 + 1] = static_cast<uint8_t>((static_cast<uint16_t>(s) >> 8) & 0xFF);
         }
         outActualCodec = CodecId::PCM16;
+        return bytesNeeded;
+    }
+
+    if (current_.codec == CodecId::MuLaw) {
+        const size_t bytesNeeded = static_cast<size_t>(totalSamples);
+        if (bytesNeeded > dstCapacity) { outActualCodec = CodecId::MuLaw; return 0; }
+        for (int i = 0; i < totalSamples; ++i) {
+            dst[i] = linearToMuLaw(floatToInt16(interleaved[i]));
+        }
+        outActualCodec = CodecId::MuLaw;
+        return bytesNeeded;
+    }
+
+    if (current_.codec == CodecId::Adpcm) {
+        const size_t headerBytes = static_cast<size_t>(ch) * 4;
+        const size_t nibbleSamples = static_cast<size_t>((std::max)(0, numFrames - 1)) * static_cast<size_t>(ch);
+        const size_t dataBytes = (nibbleSamples + 1) >> 1;
+        const size_t bytesNeeded = headerBytes + dataBytes;
+        if (bytesNeeded > dstCapacity) { outActualCodec = CodecId::Adpcm; return 0; }
+
+        int32_t pred[4] = { 0, 0, 0, 0 };
+        int stepIdx[4] = { 0, 0, 0, 0 };
+        for (int c = 0; c < ch; ++c) {
+            const int16_t s0 = floatToInt16(interleaved[c]);
+            pred[c] = static_cast<int32_t>(s0);
+            stepIdx[c] = (std::min)(88, static_cast<int>(adpcmPrevStep_[c]));
+            dst[c * 4 + 0] = static_cast<uint8_t>(s0 & 0xFF);
+            dst[c * 4 + 1] = static_cast<uint8_t>((static_cast<uint16_t>(s0) >> 8) & 0xFF);
+            dst[c * 4 + 2] = static_cast<uint8_t>(stepIdx[c]);
+            dst[c * 4 + 3] = 0;
+        }
+        if (dataBytes > 0) std::memset(dst + headerBytes, 0, dataBytes);
+
+        size_t sIdx = 0;
+        for (int f = 1; f < numFrames; ++f) {
+            for (int c = 0; c < ch; ++c) {
+                const int16_t s = floatToInt16(interleaved[f * ch + c]);
+                const uint8_t nib = imaEncodeSample(s, pred[c], stepIdx[c]);
+                uint8_t& byte = dst[headerBytes + (sIdx >> 1)];
+                if ((sIdx & 1) == 0) byte = static_cast<uint8_t>(nib & 0x0F);
+                else                 byte |= static_cast<uint8_t>((nib & 0x0F) << 4);
+                ++sIdx;
+            }
+        }
+        for (int c = 0; c < ch; ++c) adpcmPrevStep_[c] = static_cast<uint8_t>(stepIdx[c]);
+        outActualCodec = CodecId::Adpcm;
         return bytesNeeded;
     }
 
@@ -188,6 +323,45 @@ int AudioCodec::decode(const uint8_t* src, size_t srcBytes, CodecId codec,
             interleavedOut[i] = static_cast<float>(s) / 32768.0f;
         }
         return frames;
+    }
+
+    if (codec == CodecId::MuLaw && src != nullptr) {
+        const int totalSamples = (std::min)(static_cast<int>(srcBytes), maxFrames * ch);
+        const int frames = totalSamples / ch;
+        for (int i = 0; i < frames * ch; ++i) {
+            interleavedOut[i] = static_cast<float>(muLawToLinear(src[i])) / 32768.0f;
+        }
+        return frames;
+    }
+
+    if (codec == CodecId::Adpcm && src != nullptr && ch <= 4) {
+        const size_t headerBytes = static_cast<size_t>(ch) * 4;
+        if (srcBytes < headerBytes) return 0;
+
+        int32_t pred[4] = { 0, 0, 0, 0 };
+        int stepIdx[4] = { 0, 0, 0, 0 };
+        for (int c = 0; c < ch; ++c) {
+            const int16_t s0 = static_cast<int16_t>(
+                static_cast<uint16_t>(src[c * 4 + 0])
+                | (static_cast<uint16_t>(src[c * 4 + 1]) << 8));
+            pred[c] = static_cast<int32_t>(s0);
+            stepIdx[c] = (std::max)(0, (std::min)(88, static_cast<int>(src[c * 4 + 2])));
+            interleavedOut[c] = static_cast<float>(s0) / 32768.0f;
+        }
+
+        const size_t availNibbles = (srcBytes - headerBytes) * 2;
+        const int extraFrames = (std::min)(maxFrames - 1, static_cast<int>(availNibbles / static_cast<size_t>(ch)));
+        size_t sIdx = 0;
+        for (int f = 1; f <= extraFrames; ++f) {
+            for (int c = 0; c < ch; ++c) {
+                const uint8_t packed = src[headerBytes + (sIdx >> 1)];
+                const uint8_t nib = ((sIdx & 1) == 0) ? (packed & 0x0F) : ((packed >> 4) & 0x0F);
+                const int16_t s = imaDecodeSample(nib, pred[c], stepIdx[c]);
+                interleavedOut[f * ch + c] = static_cast<float>(s) / 32768.0f;
+                ++sIdx;
+            }
+        }
+        return 1 + extraFrames;
     }
 
     if ((codec == CodecId::PCM24 || codec == CodecId::FLAC) && src != nullptr) {

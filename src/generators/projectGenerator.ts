@@ -128,6 +128,7 @@ ${config.formats.clap ? `clap_juce_extensions_plugin(TARGET ${targetName}
 target_sources(${targetName} PRIVATE
     Source/PluginProcessor.cpp
     Source/PluginEditor.cpp
+    Source/Audio/SystemAudioCapture.cpp
     Source/Codec/AudioCodec.cpp
     Source/Net/UdpAudioTransport.cpp
 )
@@ -163,7 +164,7 @@ target_link_libraries(${targetName}
 )
 
 if(WIN32)
-    target_link_libraries(${targetName} PRIVATE ws2_32)
+    target_link_libraries(${targetName} PRIVATE ws2_32 ole32 uuid)
 endif()
 
 if(MSVC)
@@ -213,8 +214,10 @@ static constexpr uint16_t kMaxUdpPayload = 1436; // MTU-safe with 28-byte header
 enum class CodecId : uint8_t {
     PCM24 = 0, // Uncompressed 24-bit signed int (Lossless)
     PCM16 = 1, // Uncompressed 16-bit signed int (Lossless)
-    FLAC  = 2, // Low-latency streaming libFLAC (Lossless compressed)
-    Opus  = 3, // Restricted low-delay Opus with FEC/PLC
+    FLAC  = 2, // Low-latency streaming (currently emits lossless PCM24 for cross-plugin compatibility)
+    Opus  = 3, // Restricted low-delay Opus with FEC/PLC (8/12/16/24/48 kHz)
+    Adpcm = 4, // Fast packet-independent IMA-ADPCM 4:1 (~355 kbps stereo @ 44.1 kHz)
+    MuLaw = 5, // Fast ITU-T G.711 mu-law 8-bit (~706 kbps stereo @ 44.1 kHz)
 };
 
 enum class PacketFlags : uint8_t {
@@ -639,6 +642,7 @@ private:
     void* opusDec_ = nullptr;
     uint32_t opusDecRate_ = 0;
     uint8_t opusDecCh_ = 0;
+    uint8_t adpcmPrevStep_[4] = { 0, 0, 0, 0 };
 
     void releaseHandles() noexcept;
 };
@@ -665,6 +669,94 @@ static inline int32_t floatToInt24(float s) noexcept {
 static inline int16_t floatToInt16(float s) noexcept {
     const float clamped = (std::max)(-1.0f, (std::min)(1.0f, s));
     return static_cast<int16_t>(std::lrintf(clamped * 32767.0f));
+}
+
+static constexpr int kImaIndexTable[16] = {
+    -1, -1, -1, -1, 2, 4, 6, 8,
+    -1, -1, -1, -1, 2, 4, 6, 8
+};
+
+static constexpr int kImaStepTable[89] = {
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17,
+    19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+    50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+    130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+    337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+    876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+    2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358,
+    5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+};
+
+static inline uint8_t imaEncodeSample(int16_t sample, int32_t& predictor, int& stepIdx) noexcept {
+    int diff = static_cast<int>(sample) - predictor;
+    uint8_t nibble = 0;
+    if (diff < 0) {
+        nibble = 8;
+        diff = -diff;
+    }
+    int step = kImaStepTable[stepIdx];
+    int vpdiff = step >> 3;
+    if (diff >= step) { nibble |= 4; diff -= step; vpdiff += step; }
+    step >>= 1;
+    if (diff >= step) { nibble |= 2; diff -= step; vpdiff += step; }
+    step >>= 1;
+    if (diff >= step) { nibble |= 1; vpdiff += step; }
+
+    if (nibble & 8) predictor -= vpdiff;
+    else            predictor += vpdiff;
+    if (predictor > 32767) predictor = 32767;
+    if (predictor < -32768) predictor = -32768;
+
+    stepIdx += kImaIndexTable[nibble & 0x0F];
+    if (stepIdx < 0) stepIdx = 0;
+    if (stepIdx > 88) stepIdx = 88;
+    return nibble;
+}
+
+static inline int16_t imaDecodeSample(uint8_t nibble, int32_t& predictor, int& stepIdx) noexcept {
+    int step = kImaStepTable[stepIdx];
+    int vpdiff = step >> 3;
+    if (nibble & 4) vpdiff += step;
+    if (nibble & 2) vpdiff += (step >> 1);
+    if (nibble & 1) vpdiff += (step >> 2);
+
+    if (nibble & 8) predictor -= vpdiff;
+    else            predictor += vpdiff;
+    if (predictor > 32767) predictor = 32767;
+    if (predictor < -32768) predictor = -32768;
+
+    stepIdx += kImaIndexTable[nibble & 0x0F];
+    if (stepIdx < 0) stepIdx = 0;
+    if (stepIdx > 88) stepIdx = 88;
+    return static_cast<int16_t>(predictor);
+}
+
+static inline uint8_t linearToMuLaw(int16_t sample) noexcept {
+    static constexpr int kBias = 0x84;
+    static constexpr int kClip = 32635;
+    int s = sample;
+    uint8_t sign = 0;
+    if (s < 0) {
+        sign = 0x80;
+        s = -s;
+    }
+    if (s > kClip) s = kClip;
+    s += kBias;
+
+    int exponent = 7;
+    for (int mask = 0x4000; (s & mask) == 0 && exponent > 0; mask >>= 1) {
+        --exponent;
+    }
+    const int mantissa = (s >> (exponent + 3)) & 0x0F;
+    return static_cast<uint8_t>(~(sign | (exponent << 4) | mantissa));
+}
+
+static inline int16_t muLawToLinear(uint8_t uval) noexcept {
+    static constexpr int kBias = 0x84;
+    uval = static_cast<uint8_t>(~uval);
+    const int t = (((uval & 0x0F) << 3) + kBias) << ((uval & 0x70) >> 4);
+    return static_cast<int16_t>((uval & 0x80) ? (kBias - t) : (t - kBias));
 }
 
 static inline bool isOpusSampleRate(uint32_t sr) noexcept {
@@ -705,6 +797,7 @@ bool AudioCodec::configure(const CodecSettings& settings) {
     releaseHandles();
     current_ = settings;
     current_.channels = static_cast<uint8_t>((std::max)(1, (std::min)(4, static_cast<int>(settings.channels))));
+    for (int c = 0; c < 4; ++c) adpcmPrevStep_[c] = 0;
 
 #if defined(LANBRIDGE_HAS_OPUS)
     if (settings.codec == CodecId::Opus && isOpusSampleRate(settings.sampleRate)) {
@@ -752,6 +845,52 @@ size_t AudioCodec::encode(const float* interleaved, int numFrames,
             dst[i * 2 + 1] = static_cast<uint8_t>((static_cast<uint16_t>(s) >> 8) & 0xFF);
         }
         outActualCodec = CodecId::PCM16;
+        return bytesNeeded;
+    }
+
+    if (current_.codec == CodecId::MuLaw) {
+        const size_t bytesNeeded = static_cast<size_t>(totalSamples);
+        if (bytesNeeded > dstCapacity) { outActualCodec = CodecId::MuLaw; return 0; }
+        for (int i = 0; i < totalSamples; ++i) {
+            dst[i] = linearToMuLaw(floatToInt16(interleaved[i]));
+        }
+        outActualCodec = CodecId::MuLaw;
+        return bytesNeeded;
+    }
+
+    if (current_.codec == CodecId::Adpcm) {
+        const size_t headerBytes = static_cast<size_t>(ch) * 4;
+        const size_t nibbleSamples = static_cast<size_t>((std::max)(0, numFrames - 1)) * static_cast<size_t>(ch);
+        const size_t dataBytes = (nibbleSamples + 1) >> 1;
+        const size_t bytesNeeded = headerBytes + dataBytes;
+        if (bytesNeeded > dstCapacity) { outActualCodec = CodecId::Adpcm; return 0; }
+
+        int32_t pred[4] = { 0, 0, 0, 0 };
+        int stepIdx[4] = { 0, 0, 0, 0 };
+        for (int c = 0; c < ch; ++c) {
+            const int16_t s0 = floatToInt16(interleaved[c]);
+            pred[c] = static_cast<int32_t>(s0);
+            stepIdx[c] = (std::min)(88, static_cast<int>(adpcmPrevStep_[c]));
+            dst[c * 4 + 0] = static_cast<uint8_t>(s0 & 0xFF);
+            dst[c * 4 + 1] = static_cast<uint8_t>((static_cast<uint16_t>(s0) >> 8) & 0xFF);
+            dst[c * 4 + 2] = static_cast<uint8_t>(stepIdx[c]);
+            dst[c * 4 + 3] = 0;
+        }
+        if (dataBytes > 0) std::memset(dst + headerBytes, 0, dataBytes);
+
+        size_t sIdx = 0;
+        for (int f = 1; f < numFrames; ++f) {
+            for (int c = 0; c < ch; ++c) {
+                const int16_t s = floatToInt16(interleaved[f * ch + c]);
+                const uint8_t nib = imaEncodeSample(s, pred[c], stepIdx[c]);
+                uint8_t& byte = dst[headerBytes + (sIdx >> 1)];
+                if ((sIdx & 1) == 0) byte = static_cast<uint8_t>(nib & 0x0F);
+                else                 byte |= static_cast<uint8_t>((nib & 0x0F) << 4);
+                ++sIdx;
+            }
+        }
+        for (int c = 0; c < ch; ++c) adpcmPrevStep_[c] = static_cast<uint8_t>(stepIdx[c]);
+        outActualCodec = CodecId::Adpcm;
         return bytesNeeded;
     }
 
@@ -836,6 +975,45 @@ int AudioCodec::decode(const uint8_t* src, size_t srcBytes, CodecId codec,
             interleavedOut[i] = static_cast<float>(s) / 32768.0f;
         }
         return frames;
+    }
+
+    if (codec == CodecId::MuLaw && src != nullptr) {
+        const int totalSamples = (std::min)(static_cast<int>(srcBytes), maxFrames * ch);
+        const int frames = totalSamples / ch;
+        for (int i = 0; i < frames * ch; ++i) {
+            interleavedOut[i] = static_cast<float>(muLawToLinear(src[i])) / 32768.0f;
+        }
+        return frames;
+    }
+
+    if (codec == CodecId::Adpcm && src != nullptr && ch <= 4) {
+        const size_t headerBytes = static_cast<size_t>(ch) * 4;
+        if (srcBytes < headerBytes) return 0;
+
+        int32_t pred[4] = { 0, 0, 0, 0 };
+        int stepIdx[4] = { 0, 0, 0, 0 };
+        for (int c = 0; c < ch; ++c) {
+            const int16_t s0 = static_cast<int16_t>(
+                static_cast<uint16_t>(src[c * 4 + 0])
+                | (static_cast<uint16_t>(src[c * 4 + 1]) << 8));
+            pred[c] = static_cast<int32_t>(s0);
+            stepIdx[c] = (std::max)(0, (std::min)(88, static_cast<int>(src[c * 4 + 2])));
+            interleavedOut[c] = static_cast<float>(s0) / 32768.0f;
+        }
+
+        const size_t availNibbles = (srcBytes - headerBytes) * 2;
+        const int extraFrames = (std::min)(maxFrames - 1, static_cast<int>(availNibbles / static_cast<size_t>(ch)));
+        size_t sIdx = 0;
+        for (int f = 1; f <= extraFrames; ++f) {
+            for (int c = 0; c < ch; ++c) {
+                const uint8_t packed = src[headerBytes + (sIdx >> 1)];
+                const uint8_t nib = ((sIdx & 1) == 0) ? (packed & 0x0F) : ((packed >> 4) & 0x0F);
+                const int16_t s = imaDecodeSample(nib, pred[c], stepIdx[c]);
+                interleavedOut[f * ch + c] = static_cast<float>(s) / 32768.0f;
+                ++sIdx;
+            }
+        }
+        return 1 + extraFrames;
     }
 
     if ((codec == CodecId::PCM24 || codec == CodecId::FLAC) && src != nullptr) {
@@ -969,7 +1147,7 @@ private:
     static int computeEffectiveTxFrames(const TransportConfig& cfg) noexcept;
 
     static constexpr int kRingCapacitySamples = 48000;
-    static constexpr size_t kJitterSlots = 16;
+    static constexpr size_t kJitterSlots = 24;
 
     juce::AbstractFifo fifo_ { kRingCapacitySamples };
     std::vector<float> ringBuffer_;
@@ -985,6 +1163,7 @@ private:
     bool jitterPrimed_ = false;
     bool hasRxSeq_ = false;
     uint32_t nextPlaySeq_ = 0;
+    uint32_t highestRxSeq_ = 0;
     int jitterCount_ = 0;
     uint32_t lastPlayoutRate_ = 48000;
     uint8_t lastPlayoutCh_ = 2;
@@ -1056,7 +1235,7 @@ bool UdpAudioTransport::isMulticastIp(const juce::String& ip) {
 }
 
 int UdpAudioTransport::computeEffectiveTxFrames(const TransportConfig& cfg) noexcept {
-    int requested = (std::max)(32, (std::min)(512, cfg.framesPerPacket));
+    int requested = (std::max)(32, (std::min)(1024, cfg.framesPerPacket));
     const int ch = (std::max)(1, (std::min)(4, static_cast<int>(cfg.codec.channels)));
 
     if (cfg.codec.codec == CodecId::Opus) {
@@ -1065,13 +1244,24 @@ int UdpAudioTransport::computeEffectiveTxFrames(const TransportConfig& cfg) noex
             return opusFrames;
     }
 
-    // Clamp PCM/FLAC chunk size strictly inside MTU-safe payload (leaving room for PSK auth tag)
-    const int bytesPerFrame = (cfg.codec.codec == CodecId::PCM16 ? 2 : 3) * ch;
+    // Clamp frame count strictly inside MTU-safe payload (leaving room for PSK auth tag)
     const size_t maxPlain = cfg.psk.trim().isNotEmpty()
         ? (kMaxUdpPayload - PacketCipher::kTagBytes)
         : kMaxUdpPayload;
-    const int maxSafeFrames = (std::max)(32, static_cast<int>(maxPlain) / (std::max)(1, bytesPerFrame));
-    return (std::min)(requested, maxSafeFrames);
+
+    int maxSafeFrames = 32;
+    if (cfg.codec.codec == CodecId::Adpcm) {
+        const size_t headerBytes = static_cast<size_t>(ch) * 4;
+        const size_t availBytes = maxPlain > headerBytes ? (maxPlain - headerBytes) : 0;
+        const size_t availNibbles = availBytes * 2;
+        maxSafeFrames = (std::max)(32, static_cast<int>(availNibbles / static_cast<size_t>(ch)) + 1);
+    } else if (cfg.codec.codec == CodecId::MuLaw) {
+        maxSafeFrames = (std::max)(32, static_cast<int>(maxPlain) / (std::max)(1, ch));
+    } else {
+        const int bytesPerFrame = (cfg.codec.codec == CodecId::PCM16 ? 2 : 3) * ch;
+        maxSafeFrames = (std::max)(32, static_cast<int>(maxPlain) / (std::max)(1, bytesPerFrame));
+    }
+    return (std::min)(requested, (std::min)(1024, maxSafeFrames));
 }
 
 void UdpAudioTransport::resetJitterBuffer() noexcept {
@@ -1079,6 +1269,7 @@ void UdpAudioTransport::resetJitterBuffer() noexcept {
     jitterPrimed_ = false;
     hasRxSeq_ = false;
     nextPlaySeq_ = 0;
+    highestRxSeq_ = 0;
     jitterCount_ = 0;
 }
 
@@ -1089,7 +1280,7 @@ void UdpAudioTransport::startSender(const TransportConfig& cfg) {
     streamId_.store(hashStreamName(streamName_.toRawUTF8()), std::memory_order_relaxed);
     activePort_ = cfg.port;
     framesPerPacket_ = computeEffectiveTxFrames(cfg);
-    jitterPackets_ = (std::max)(0, (std::min)(8, cfg.jitterPackets));
+    jitterPackets_ = (std::max)(0, (std::min)(16, cfg.jitterPackets));
     enableDiscovery_ = cfg.enableDiscovery;
     enableAsrc_ = cfg.enableAsrc;
     enableRtpAes67_ = cfg.enableRtpAes67;
@@ -1191,8 +1382,8 @@ void UdpAudioTransport::startReceiver(const TransportConfig& cfg) {
     streamName_ = cfg.streamName.trim(); // Empty or "*" accepts any stream
     streamId_.store(hashStreamName(streamName_.toRawUTF8()), std::memory_order_relaxed);
     activePort_ = cfg.port;
-    framesPerPacket_ = (std::max)(32, (std::min)(512, cfg.framesPerPacket));
-    jitterPackets_ = (std::max)(0, (std::min)(8, cfg.jitterPackets));
+    framesPerPacket_ = (std::max)(32, (std::min)(1024, cfg.framesPerPacket));
+    jitterPackets_ = (std::max)(0, (std::min)(16, cfg.jitterPackets));
     enableDiscovery_ = cfg.enableDiscovery;
     enableAsrc_ = cfg.enableAsrc;
     enableRtpAes67_ = cfg.enableRtpAes67;
@@ -1529,22 +1720,29 @@ void UdpAudioTransport::run() {
             if (!hasRxSeq_) {
                 hasRxSeq_ = true;
                 nextPlaySeq_ = hdr.sequence;
+                highestRxSeq_ = hdr.sequence;
                 jitterPrimed_ = false;
                 jitterCount_ = 0;
             }
 
             const int32_t delta = static_cast<int32_t>(hdr.sequence - nextPlaySeq_);
+            const bool txRestart = (hdr.sequence < 4 && nextPlaySeq_ > 16);
             // Resync cleanly on sender restart or massive jump
-            if (delta < -64 || delta > 64) {
+            if (delta < -64 || delta > 64 || txRestart) {
                 resetJitterBuffer();
                 hasRxSeq_ = true;
                 nextPlaySeq_ = hdr.sequence;
+                highestRxSeq_ = hdr.sequence;
             } else if (delta < 0) {
                 // Late or duplicate packet (already played or superseded)
                 continue;
             }
 
-            // If packet arrives beyond the 16-slot ring horizon, advance playout to make room
+            const bool isTrulyOutOfOrder = static_cast<int32_t>(hdr.sequence - highestRxSeq_) < 0;
+            if (!isTrulyOutOfOrder)
+                highestRxSeq_ = hdr.sequence;
+
+            // If packet arrives beyond the jitter ring horizon, advance playout to make room
             while (static_cast<int32_t>(hdr.sequence - nextPlaySeq_) >= static_cast<int32_t>(kJitterSlots)) {
                 auto& head = jitterRing_[static_cast<size_t>(nextPlaySeq_) % kJitterSlots];
                 if (head.valid && head.seq == nextPlaySeq_) {
@@ -1561,7 +1759,7 @@ void UdpAudioTransport::run() {
             if (slot.valid && slot.seq == hdr.sequence)
                 continue; // duplicate packet
 
-            if (delta > 0)
+            if (isTrulyOutOfOrder)
                 reorderedPackets_.fetch_add(1, std::memory_order_relaxed);
 
             if (payloadLen > slot.payload.size()) continue;
@@ -1583,9 +1781,412 @@ void UdpAudioTransport::run() {
 } // namespace lanbridge
 `;
 
+  const systemAudioCaptureHeader = `#pragma once
+#include <juce_core/juce_core.h>
+#include <atomic>
+#include <cstdint>
+#include <functional>
+
+namespace lanbridge {
+
+// Cross-platform system playback capture (WASAPI Loopback on Windows).
+// Captures whatever audio is playing on the PC (browsers, players, games)
+// without needing a virtual audio cable. Only active in Standalone TX mode.
+class SystemAudioCapture : private juce::Thread {
+public:
+    using AudioCallback = std::function<void(const float* interleaved, int numFrames, int numChannels)>;
+
+    SystemAudioCapture();
+    ~SystemAudioCapture() override;
+
+    static bool isSupported() noexcept;
+
+    // Probes the current default render endpoint format (outputs 1 or 2 channels).
+    // Returns true if a valid playback device was found.
+    bool probeFormat(uint32_t& outSampleRate, int& outChannels);
+
+    // Starts background loopback capture; callback is invoked on the capture thread.
+    bool start(AudioCallback callback, uint32_t expectedSampleRate, int expectedChannels);
+    void stop();
+
+    bool isRunning() const noexcept { return running_.load(std::memory_order_relaxed); }
+    uint32_t getSampleRate() const noexcept { return activeSampleRate_.load(std::memory_order_relaxed); }
+    int getChannels() const noexcept { return activeChannels_.load(std::memory_order_relaxed); }
+    juce::String getLastError() const;
+
+private:
+    void run() override;
+    void setError(const juce::String& err);
+
+    AudioCallback callback_;
+    std::atomic<bool> running_ { false };
+    std::atomic<uint32_t> activeSampleRate_ { 48000 };
+    std::atomic<int> activeChannels_ { 2 };
+    uint32_t expectedSampleRate_ = 48000;
+    int expectedChannels_ = 2;
+
+    mutable juce::CriticalSection errLock_;
+    juce::String lastError_;
+};
+
+} // namespace lanbridge
+`;
+
+  const systemAudioCaptureCpp = `#include "SystemAudioCapture.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+#if defined(_WIN32)
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #include <windows.h>
+  #include <objbase.h>
+  #include <mmdeviceapi.h>
+  #include <audioclient.h>
+  #include <mmreg.h>
+#endif
+
+namespace lanbridge {
+
+#if defined(_WIN32)
+namespace {
+
+static const GUID kSubTypeIeeeFloat = {
+    0x00000003, 0x0000, 0x0010,
+    { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 }
+};
+
+static const GUID kSubTypePcm = {
+    0x00000001, 0x0000, 0x0010,
+    { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 }
+};
+
+static bool inspectWaveFormat(const WAVEFORMATEX* fmt, bool& outIsFloat, int& outBits, int& outSrcCh) noexcept {
+    if (fmt == nullptr || fmt->nChannels == 0 || fmt->nSamplesPerSec == 0)
+        return false;
+
+    outSrcCh = static_cast<int>(fmt->nChannels);
+    outBits = static_cast<int>(fmt->wBitsPerSample);
+    outIsFloat = false;
+
+    if (fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) {
+        outIsFloat = (outBits == 32);
+        return outIsFloat;
+    }
+    if (fmt->wFormatTag == WAVE_FORMAT_PCM) {
+        return outBits == 16 || outBits == 24 || outBits == 32;
+    }
+    if (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt->cbSize >= 22) {
+        const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(fmt);
+        if (IsEqualGUID(ext->SubFormat, kSubTypeIeeeFloat)) {
+            outIsFloat = (outBits == 32);
+            return outIsFloat;
+        }
+        if (IsEqualGUID(ext->SubFormat, kSubTypePcm)) {
+            return outBits == 16 || outBits == 24 || outBits == 32;
+        }
+    }
+    return false;
+}
+
+static inline float readSampleNormalized(const uint8_t* ptr, bool isFloat, int bits) noexcept {
+    if (isFloat && bits == 32) {
+        float v = 0.0f;
+        std::memcpy(&v, ptr, sizeof(float));
+        if (!std::isfinite(v)) return 0.0f;
+        return (std::max)(-1.0f, (std::min)(1.0f, v));
+    }
+    if (bits == 16) {
+        int16_t s = 0;
+        std::memcpy(&s, ptr, sizeof(int16_t));
+        return static_cast<float>(s) / 32768.0f;
+    }
+    if (bits == 24) {
+        int32_t v = static_cast<int32_t>(ptr[0])
+                  | (static_cast<int32_t>(ptr[1]) << 8)
+                  | (static_cast<int32_t>(ptr[2]) << 16);
+        if (v & 0x800000) v |= ~0xFFFFFF;
+        return static_cast<float>(v) / 8388608.0f;
+    }
+    if (bits == 32) {
+        int32_t s = 0;
+        std::memcpy(&s, ptr, sizeof(int32_t));
+        return static_cast<float>(static_cast<double>(s) / 2147483648.0);
+    }
+    return 0.0f;
+}
+
+template <typename T>
+static void safeRelease(T*& p) noexcept {
+    if (p != nullptr) {
+        p->Release();
+        p = nullptr;
+    }
+}
+
+} // namespace
+#endif
+
+SystemAudioCapture::SystemAudioCapture()
+    : juce::Thread("LanBridgeSysAudio") {}
+
+SystemAudioCapture::~SystemAudioCapture() {
+    stop();
+}
+
+bool SystemAudioCapture::isSupported() noexcept {
+#if defined(_WIN32)
+    return true;
+#else
+    return false;
+#endif
+}
+
+void SystemAudioCapture::setError(const juce::String& err) {
+    const juce::ScopedLock sl(errLock_);
+    lastError_ = err;
+}
+
+juce::String SystemAudioCapture::getLastError() const {
+    const juce::ScopedLock sl(errLock_);
+    return lastError_;
+}
+
+bool SystemAudioCapture::probeFormat(uint32_t& outSampleRate, int& outChannels) {
+#if defined(_WIN32)
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool didInit = SUCCEEDED(comHr);
+
+    IMMDeviceEnumerator* enumerator = nullptr;
+    IMMDevice* device = nullptr;
+    IAudioClient* client = nullptr;
+    WAVEFORMATEX* mixFmt = nullptr;
+    bool ok = false;
+
+    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                  __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator));
+    if (SUCCEEDED(hr) && enumerator != nullptr) {
+        hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+    }
+    if (SUCCEEDED(hr) && device != nullptr) {
+        hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client));
+    }
+    if (SUCCEEDED(hr) && client != nullptr) {
+        hr = client->GetMixFormat(&mixFmt);
+    }
+    if (SUCCEEDED(hr) && mixFmt != nullptr && mixFmt->nSamplesPerSec >= 8000 && mixFmt->nChannels >= 1) {
+        outSampleRate = static_cast<uint32_t>(mixFmt->nSamplesPerSec);
+        outChannels = (mixFmt->nChannels == 1) ? 1 : 2;
+        activeSampleRate_.store(outSampleRate, std::memory_order_relaxed);
+        activeChannels_.store(outChannels, std::memory_order_relaxed);
+        ok = true;
+    } else {
+        setError(juce::String::fromUTF8("Не вдалося відкрити аудіовихід Windows (WASAPI)."));
+    }
+
+    if (mixFmt != nullptr) CoTaskMemFree(mixFmt);
+    safeRelease(client);
+    safeRelease(device);
+    safeRelease(enumerator);
+    if (didInit) CoUninitialize();
+    return ok;
+#else
+    juce::ignoreUnused(outSampleRate, outChannels);
+    setError(juce::String::fromUTF8("Захоплення звуку ПК доступне на Windows (WASAPI Loopback)."));
+    return false;
+#endif
+}
+
+bool SystemAudioCapture::start(AudioCallback callback, uint32_t expectedSampleRate, int expectedChannels) {
+    stop();
+    setError({});
+
+#if !defined(_WIN32)
+    juce::ignoreUnused(callback, expectedSampleRate, expectedChannels);
+    setError(juce::String::fromUTF8("Захоплення звуку ПК доступне на Windows (WASAPI Loopback)."));
+    return false;
+#else
+    callback_ = std::move(callback);
+    expectedSampleRate_ = expectedSampleRate;
+    expectedChannels_ = (expectedChannels == 1) ? 1 : 2;
+    running_.store(true, std::memory_order_release);
+    startThread(juce::Thread::Priority::high);
+    return true;
+#endif
+}
+
+void SystemAudioCapture::stop() {
+    running_.store(false, std::memory_order_release);
+    signalThreadShouldExit();
+    stopThread(1200);
+    callback_ = nullptr;
+}
+
+void SystemAudioCapture::run() {
+#if defined(_WIN32)
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool didInit = SUCCEEDED(comHr);
+
+    std::vector<float> outBuf(4096 * 2, 0.0f);
+
+    while (!threadShouldExit() && running_.load(std::memory_order_acquire)) {
+        IMMDeviceEnumerator* enumerator = nullptr;
+        IMMDevice* device = nullptr;
+        IAudioClient* client = nullptr;
+        IAudioCaptureClient* capture = nullptr;
+        WAVEFORMATEX* mixFmt = nullptr;
+
+        HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                      __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator));
+        if (SUCCEEDED(hr) && enumerator != nullptr)
+            hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+        if (SUCCEEDED(hr) && device != nullptr)
+            hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client));
+        if (SUCCEEDED(hr) && client != nullptr)
+            hr = client->GetMixFormat(&mixFmt);
+
+        bool isFloat = false;
+        int bits = 0;
+        int srcCh = 0;
+        const bool fmtOk = SUCCEEDED(hr) && inspectWaveFormat(mixFmt, isFloat, bits, srcCh);
+        if (!fmtOk) {
+            setError(juce::String::fromUTF8("Непідтримуваний формат виходу Windows."));
+            if (mixFmt != nullptr) CoTaskMemFree(mixFmt);
+            safeRelease(client);
+            safeRelease(device);
+            safeRelease(enumerator);
+            wait(400);
+            continue;
+        }
+
+        const uint32_t devRate = static_cast<uint32_t>(mixFmt->nSamplesPerSec);
+        const int outCh = expectedChannels_;
+        activeSampleRate_.store(devRate, std::memory_order_relaxed);
+        activeChannels_.store(outCh, std::memory_order_relaxed);
+
+        // Request 40 ms shared loopback buffer (low latency, glitch-free)
+        const REFERENCE_TIME hnsBufferDuration = 400000;
+        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+                                hnsBufferDuration, 0, mixFmt, nullptr);
+        if (SUCCEEDED(hr))
+            hr = client->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(&capture));
+        if (SUCCEEDED(hr))
+            hr = client->Start();
+
+        if (FAILED(hr) || capture == nullptr) {
+            setError(juce::String::fromUTF8("Не вдалося запустити WASAPI Loopback."));
+            if (mixFmt != nullptr) CoTaskMemFree(mixFmt);
+            safeRelease(capture);
+            safeRelease(client);
+            safeRelease(device);
+            safeRelease(enumerator);
+            wait(400);
+            continue;
+        }
+
+        setError({});
+        const int bytesPerSample = bits / 8;
+        const int frameStride = srcCh * bytesPerSample;
+
+        while (!threadShouldExit() && running_.load(std::memory_order_acquire)) {
+            UINT32 packetFrames = 0;
+            hr = capture->GetNextPacketSize(&packetFrames);
+            if (hr == AUDCLNT_E_DEVICE_INVALIDATED || FAILED(hr))
+                break; // Default speaker changed — reopen cleanly
+
+            if (packetFrames == 0) {
+                wait(2);
+                continue;
+            }
+
+            while (packetFrames > 0 && !threadShouldExit() && running_.load(std::memory_order_acquire)) {
+                BYTE* data = nullptr;
+                UINT32 framesAvailable = 0;
+                DWORD flags = 0;
+
+                hr = capture->GetBuffer(&data, &framesAvailable, &flags, nullptr, nullptr);
+                if (FAILED(hr)) break;
+
+                const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || data == nullptr;
+                UINT32 offset = 0;
+                while (offset < framesAvailable) {
+                    const UINT32 chunk = (std::min)(framesAvailable - offset, static_cast<UINT32>(1024));
+                    const size_t needed = static_cast<size_t>(chunk) * static_cast<size_t>(outCh);
+                    if (outBuf.size() < needed) outBuf.resize(needed, 0.0f);
+
+                    if (silent) {
+                        std::memset(outBuf.data(), 0, needed * sizeof(float));
+                    } else {
+                        const uint8_t* frameBase = data + static_cast<size_t>(offset) * static_cast<size_t>(frameStride);
+                        for (UINT32 f = 0; f < chunk; ++f) {
+                            const uint8_t* fp = frameBase + static_cast<size_t>(f) * static_cast<size_t>(frameStride);
+                            if (outCh == 1) {
+                                float mono = 0.0f;
+                                for (int c = 0; c < srcCh; ++c)
+                                    mono += readSampleNormalized(fp + c * bytesPerSample, isFloat, bits);
+                                outBuf[f] = mono / static_cast<float>((std::max)(1, srcCh));
+                            } else {
+                                float l = readSampleNormalized(fp, isFloat, bits);
+                                float r = (srcCh >= 2) ? readSampleNormalized(fp + bytesPerSample, isFloat, bits) : l;
+                                // Fold surround/center channels gently if output is 5.1/7.1
+                                if (srcCh > 2) {
+                                    const float cSample = readSampleNormalized(fp + 2 * bytesPerSample, isFloat, bits) * 0.5f;
+                                    l += cSample;
+                                    r += cSample;
+                                    for (int c = 4; c < srcCh; c += 2) {
+                                        l += readSampleNormalized(fp + c * bytesPerSample, isFloat, bits) * 0.35f;
+                                        if (c + 1 < srcCh)
+                                            r += readSampleNormalized(fp + (c + 1) * bytesPerSample, isFloat, bits) * 0.35f;
+                                    }
+                                    l = (std::max)(-1.0f, (std::min)(1.0f, l));
+                                    r = (std::max)(-1.0f, (std::min)(1.0f, r));
+                                }
+                                outBuf[f * 2 + 0] = l;
+                                outBuf[f * 2 + 1] = r;
+                            }
+                        }
+                    }
+
+                    if (callback_) {
+                        callback_(outBuf.data(), static_cast<int>(chunk), outCh);
+                    }
+                    offset += chunk;
+                }
+
+                capture->ReleaseBuffer(framesAvailable);
+                hr = capture->GetNextPacketSize(&packetFrames);
+                if (FAILED(hr)) break;
+            }
+        }
+
+        client->Stop();
+        if (mixFmt != nullptr) CoTaskMemFree(mixFmt);
+        safeRelease(capture);
+        safeRelease(client);
+        safeRelease(device);
+        safeRelease(enumerator);
+
+        if (!threadShouldExit() && running_.load(std::memory_order_acquire))
+            wait(250);
+    }
+
+    if (didInit) CoUninitialize();
+#endif
+}
+
+} // namespace lanbridge
+`;
+
   const processorHeader = `#pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "Net/UdpAudioTransport.h"
+#include "Audio/SystemAudioCapture.h"
 #include <array>
 #include <atomic>
 #include <mutex>
@@ -1641,13 +2242,17 @@ public:
     void startStream();
     void stopStream();
     bool isStreamRunning() const noexcept { return transport.isRunning(); }
+    bool isStandaloneApp() const noexcept { return wrapperType == wrapperType_Standalone; }
+    bool isSystemAudioSupported() const noexcept { return lanbridge::SystemAudioCapture::isSupported(); }
+    bool isSystemAudioActive() const noexcept { return systemCaptureStreaming_.load(std::memory_order_relaxed); }
+    juce::String getSystemAudioError() const { return systemCapture_.getLastError(); }
 
     juce::String getTargetHost() const;
     int getTargetPort() const;
     juce::String getStreamName() const;
     juce::String getPskKey() const;
-    double getCurrentSampleRate() const noexcept { return currentSampleRate_.load(std::memory_order_relaxed); }
-    int getHostChannels() const noexcept { return currentChannels_.load(std::memory_order_relaxed); }
+    double getCurrentSampleRate() const noexcept;
+    int getHostChannels() const noexcept;
     int getSelectedBufferSamples() const;
     int getSelectedJitterPackets() const;
     int getSelectedChannels() const;
@@ -1677,6 +2282,9 @@ private:
     std::atomic<double> currentSampleRate_ { 48000.0 };
     std::atomic<int> currentChannels_ { 2 };
     std::atomic<bool> wantRunning_ { true };
+    std::atomic<bool> systemCaptureStreaming_ { false };
+    lanbridge::SystemAudioCapture systemCapture_;
+    std::vector<float> sysAudioScratch_;
     std::vector<float> interleavedScratch_;
     double testPhase_ = 0.0;
     std::array<double, 4> chordPhases_ { 0.0, 0.0, 0.0, 0.0 };
@@ -1708,6 +2316,8 @@ ${targetName}AudioProcessor::${targetName}AudioProcessor()
 }
 
 ${targetName}AudioProcessor::~${targetName}AudioProcessor() {
+    systemCaptureStreaming_.store(false, std::memory_order_release);
+    systemCapture_.stop();
     transport.stopTransport();
 }
 
@@ -1718,15 +2328,15 @@ juce::AudioProcessorValueTreeState::ParameterLayout ${targetName}AudioProcessor:
     p.push_back(std::make_unique<juce::AudioParameterChoice>("transport", "Transport",
         juce::StringArray { "Multicast", "Unicast", "RTP / AES67" }, 0));
     p.push_back(std::make_unique<juce::AudioParameterChoice>("codec", "Codec",
-        juce::StringArray { "PCM 24-bit", "PCM 16-bit", "FLAC", "Opus" }, 0));
+        juce::StringArray { "PCM 24-bit", "PCM 16-bit", "FLAC", "Opus", "ADPCM 4:1", "Mu-Law 8-bit" }, 0));
     p.push_back(std::make_unique<juce::AudioParameterChoice>("buffer", "Buffer Samples",
-        juce::StringArray { "32", "64", "128", "256", "512" }, 1));
+        juce::StringArray { "32", "64", "128", "256", "512", "1024" }, 2));
     p.push_back(std::make_unique<juce::AudioParameterChoice>("jitter", "Jitter Packets",
-        juce::StringArray { "0", "1", "2", "3", "4", "6" }, 2));
+        juce::StringArray { "0", "1", "2", "3", "4", "6", "8", "12" }, 3));
     p.push_back(std::make_unique<juce::AudioParameterChoice>("channels", "Channels",
         juce::StringArray { "1 ch", "2 ch", "4 ch" }, 1));
     p.push_back(std::make_unique<juce::AudioParameterInt>("bitrate", "Opus Bitrate (kbps)",
-        64, 512, 256));
+        32, 512, 128));
     p.push_back(std::make_unique<juce::AudioParameterInt>("flacLevel", "FLAC Level",
         0, 5, 1));
     p.push_back(std::make_unique<juce::AudioParameterChoice>("testSignal", "Test Signal",
@@ -1738,18 +2348,19 @@ juce::AudioProcessorValueTreeState::ParameterLayout ${targetName}AudioProcessor:
     p.push_back(std::make_unique<juce::AudioParameterBool>("asrc", "Clock Drift ASRC", true));
     p.push_back(std::make_unique<juce::AudioParameterBool>("dscp", "DSCP QoS", true));
     p.push_back(std::make_unique<juce::AudioParameterBool>("discovery", "LAN Discovery", true));
+    p.push_back(std::make_unique<juce::AudioParameterBool>("systemAudio", "PC System Audio Loopback", false));
     return { p.begin(), p.end() };
 }
 
 int ${targetName}AudioProcessor::getSelectedBufferSamples() const {
-    static constexpr int kSizes[] = { 32, 64, 128, 256, 512 };
-    const int idx = juce::jlimit(0, 4, static_cast<int>(apvts.getRawParameterValue("buffer")->load()));
+    static constexpr int kSizes[] = { 32, 64, 128, 256, 512, 1024 };
+    const int idx = juce::jlimit(0, 5, static_cast<int>(apvts.getRawParameterValue("buffer")->load()));
     return kSizes[idx];
 }
 
 int ${targetName}AudioProcessor::getSelectedJitterPackets() const {
-    static constexpr int kCounts[] = { 0, 1, 2, 3, 4, 6 };
-    const int idx = juce::jlimit(0, 5, static_cast<int>(apvts.getRawParameterValue("jitter")->load()));
+    static constexpr int kCounts[] = { 0, 1, 2, 3, 4, 6, 8, 12 };
+    const int idx = juce::jlimit(0, 7, static_cast<int>(apvts.getRawParameterValue("jitter")->load()));
     return kCounts[idx];
 }
 
@@ -1783,45 +2394,62 @@ juce::String ${targetName}AudioProcessor::getPskKey() const {
     return pskKey_;
 }
 
+double ${targetName}AudioProcessor::getCurrentSampleRate() const noexcept {
+    if (systemCaptureStreaming_.load(std::memory_order_relaxed))
+        return static_cast<double>(systemCapture_.getSampleRate());
+    return currentSampleRate_.load(std::memory_order_relaxed);
+}
+
+int ${targetName}AudioProcessor::getHostChannels() const noexcept {
+    if (systemCaptureStreaming_.load(std::memory_order_relaxed))
+        return systemCapture_.getChannels();
+    return currentChannels_.load(std::memory_order_relaxed);
+}
+
 ${targetName}Metrics ${targetName}AudioProcessor::getStreamMetrics() const {
     ${targetName}Metrics m;
-    const double sr = (std::max)(8000.0, currentSampleRate_.load(std::memory_order_relaxed));
+    const double sr = (std::max)(8000.0, getCurrentSampleRate());
     const int buf = getSelectedBufferSamples();
     const int jit = getSelectedJitterPackets();
-    const int codecIdx = juce::jlimit(0, 3, static_cast<int>(apvts.getRawParameterValue("codec")->load()));
+    const int codecIdx = juce::jlimit(0, 5, static_cast<int>(apvts.getRawParameterValue("codec")->load()));
     const int transportIdx = getSelectedTransportMode();
-    const int flacLvl = juce::jlimit(0, 5, static_cast<int>(apvts.getRawParameterValue("flacLevel")->load()));
-    const int opusKbps = juce::jlimit(64, 512, static_cast<int>(apvts.getRawParameterValue("bitrate")->load()));
+    const int opusKbps = juce::jlimit(32, 512, static_cast<int>(apvts.getRawParameterValue("bitrate")->load()));
     const bool fec = apvts.getRawParameterValue("fec")->load() > 0.5f;
     const bool asrc = apvts.getRawParameterValue("asrc")->load() > 0.5f;
 
-    m.requestedChannels = getSelectedChannels();
-    m.activeChannels = juce::jlimit(1, juce::jmax(1, currentChannels_.load(std::memory_order_relaxed)), m.requestedChannels);
+    m.requestedChannels = systemCaptureStreaming_.load(std::memory_order_relaxed)
+        ? systemCapture_.getChannels()
+        : getSelectedChannels();
+    m.activeChannels = juce::jlimit(1, juce::jmax(1, getHostChannels()), m.requestedChannels);
 
     m.bufferMs = static_cast<float>((buf / sr) * 1000.0);
-    m.codecMs = codecIdx == 2 ? (0.45f + flacLvl * 0.12f) : (codecIdx == 3 ? 2.5f : 0.0f);
+    m.codecMs = codecIdx == 3 ? 2.5f : 0.0f;
     m.networkMs = transportIdx == 1 ? 0.35f : 0.45f;
     m.jitterMs = m.bufferMs * static_cast<float>(jit);
     m.totalMs = m.bufferMs + m.codecMs + m.networkMs + m.jitterMs;
 
     m.packetsPerSec = static_cast<float>(sr / static_cast<double>(buf));
 
-    double payloadKbps = 0.0;
-    if (codecIdx == 0) {
-        payloadKbps = (sr * 24.0 * m.activeChannels) / 1000.0;
+    int payloadBytes = 0;
+    if (codecIdx == 0 || codecIdx == 2) {
+        // Both PCM24 and FLAC currently emit honest lossless 24-bit PCM on the wire
+        payloadBytes = buf * m.activeChannels * 3;
     } else if (codecIdx == 1) {
-        payloadKbps = (sr * 16.0 * m.activeChannels) / 1000.0;
-    } else if (codecIdx == 2) {
-        const double factor = (std::max)(0.42, 0.62 - flacLvl * 0.032);
-        payloadKbps = ((sr * 24.0 * m.activeChannels) / 1000.0) * factor;
+        payloadBytes = buf * m.activeChannels * 2;
+    } else if (codecIdx == 4) {
+        // IMA-ADPCM 4:1: 4 bytes/ch header + 1 nibble per remaining sample
+        payloadBytes = m.activeChannels * 4 + (((buf - 1) * m.activeChannels + 1) >> 1);
+    } else if (codecIdx == 5) {
+        // G.711 mu-law: 1 byte/sample
+        payloadBytes = buf * m.activeChannels;
     } else {
-        payloadKbps = static_cast<double>(opusKbps) * (std::max)(1.0, static_cast<double>(m.activeChannels) / 2.0);
+        const double opusBps = static_cast<double>(opusKbps) * 1000.0 * (std::max)(1.0, static_cast<double>(m.activeChannels) / 2.0);
+        payloadBytes = static_cast<int>(std::ceil(opusBps / 8.0 / m.packetsPerSec));
     }
 
-    const double fecKbps = fec ? (codecIdx == 3 ? payloadKbps * 0.12 : payloadKbps * 0.25) : 0.0;
+    const double fecKbps = (fec && codecIdx == 3) ? (static_cast<double>(opusKbps) * 0.12) : 0.0;
     const bool enc = transport.isEncryptionEnabled() || getPskKey().isNotEmpty();
     const int headerBytes = (transportIdx == 2 ? 56 : 52) + (enc ? 16 : 0);
-    const int payloadBytes = static_cast<int>(std::ceil((payloadKbps * 1000.0) / 8.0 / m.packetsPerSec));
     m.bytesPerPacket = headerBytes + payloadBytes;
     m.wireKbps = static_cast<float>((m.bytesPerPacket * 8.0 * m.packetsPerSec) / 1000.0 + fecKbps);
     m.mtuSafe = m.bytesPerPacket <= 1472;
@@ -1877,7 +2505,7 @@ lanbridge::TransportConfig ${targetName}AudioProcessor::buildTransportConfig() c
     cfg.enableAsrc = apvts.getRawParameterValue("asrc")->load() > 0.5f;
     cfg.enableRtpAes67 = (getSelectedTransportMode() == 2);
 
-    const int codecIdx = juce::jlimit(0, 3, static_cast<int>(apvts.getRawParameterValue("codec")->load()));
+    const int codecIdx = juce::jlimit(0, 5, static_cast<int>(apvts.getRawParameterValue("codec")->load()));
     const int reqCh = getSelectedChannels();
     const int hostCh = juce::jmax(1, currentChannels_.load(std::memory_order_relaxed));
     cfg.codec.codec = static_cast<lanbridge::CodecId>(codecIdx);
@@ -1946,29 +2574,28 @@ void ${targetName}AudioProcessor::applyPreset(int presetIndex, bool restartIfRun
             setBool("asrc", true);
             setBool("dscp", true);
             break;
-        case 1: // Wi-Fi Lossless (FLAC L1, 128 smp, jitter 3, multicast)
-            setChoice("codec", 2);
-            setInt("flacLevel", 1);
-            setChoice("buffer", 2);
-            setChoice("jitter", 3);
+        case 1: // Wi-Fi Rescue (ADPCM 4:1, 512 smp, jitter 6, Unicast)
+            setChoice("codec", 4);
+            setChoice("buffer", 4);
+            setChoice("jitter", 5);
             setChoice("channels", 1);
-            setChoice("transport", 0);
-            setBool("fec", true);
+            setChoice("transport", 1);
+            setBool("fec", false);
             setBool("asrc", true);
             setBool("dscp", true);
             break;
-        case 2: // Opus 256 kbps (Opus, 128 smp, jitter 2, unicast)
+        case 2: // Opus 128 kbps @ 48 kHz (Opus, 256->240 smp, jitter 4, Unicast)
             setChoice("codec", 3);
-            setInt("bitrate", 256);
-            setChoice("buffer", 2);
-            setChoice("jitter", 2);
+            setInt("bitrate", 128);
+            setChoice("buffer", 3);
+            setChoice("jitter", 4);
             setChoice("channels", 1);
             setChoice("transport", 1);
             setBool("fec", true);
             setBool("asrc", true);
             setBool("dscp", true);
             break;
-        case 3: // 4-Channel Studio (PCM16, 128 smp, jitter 2, 4ch, multicast)
+        case 3: // 4-Channel Studio (PCM16, 128 smp, jitter 2, 4ch, Multicast)
             setChoice("codec", 1);
             setChoice("buffer", 2);
             setChoice("jitter", 2);
@@ -1989,8 +2616,75 @@ void ${targetName}AudioProcessor::applyPreset(int presetIndex, bool restartIfRun
 
 void ${targetName}AudioProcessor::startStream() {
     wantRunning_.store(true, std::memory_order_relaxed);
-    const auto cfg = buildTransportConfig();
+
+    // Always tear down the capture thread BEFORE stopping/restarting transport
+    // to guarantee strict single-producer access to UdpAudioTransport's FIFO.
+    systemCaptureStreaming_.store(false, std::memory_order_release);
+    systemCapture_.stop();
+
+    auto cfg = buildTransportConfig();
     const bool isTx = apvts.getRawParameterValue("mode")->load() < 0.5f;
+    const bool wantSysAudio = isTx
+        && isStandaloneApp()
+        && lanbridge::SystemAudioCapture::isSupported()
+        && (apvts.getRawParameterValue("systemAudio")->load() > 0.5f);
+
+    if (wantSysAudio) {
+        uint32_t sysSr = static_cast<uint32_t>((std::max)(8000.0, currentSampleRate_.load(std::memory_order_relaxed)));
+        int sysCh = 2;
+        if (systemCapture_.probeFormat(sysSr, sysCh)) {
+            cfg.codec.sampleRate = sysSr;
+            cfg.codec.channels = static_cast<uint8_t>(juce::jlimit(1, 2, sysCh));
+            sysAudioScratch_.assign(static_cast<size_t>(1024 * sysCh), 0.0f);
+
+            transport.startSender(cfg);
+            systemCaptureStreaming_.store(true, std::memory_order_release);
+
+            systemCapture_.start([this, sysSr](const float* data, int numFrames, int numChannels) {
+                if (!systemCaptureStreaming_.load(std::memory_order_acquire)
+                    || !transport.isRunning() || !transport.isSender())
+                    return;
+
+                const size_t total = static_cast<size_t>(numFrames * numChannels);
+                if (sysAudioScratch_.size() < total) return;
+
+                const float gainLinear = juce::Decibels::decibelsToGain(apvts.getRawParameterValue("gain")->load());
+                const bool muted = apvts.getRawParameterValue("mute")->load() > 0.5f;
+                const int testMode = juce::jlimit(0, 2, static_cast<int>(apvts.getRawParameterValue("testSignal")->load()));
+                const double sr = static_cast<double>(sysSr);
+
+                float peakL = 0.0f, peakR = 0.0f;
+                double sumLR = 0.0, sumLL = 0.0, sumRR = 0.0;
+
+                for (int s = 0; s < numFrames; ++s) {
+                    float l = 0.0f, r = 0.0f;
+                    for (int ch = 0; ch < numChannels; ++ch) {
+                        const float raw = testMode > 0
+                            ? nextTestSample(ch, testMode, sr)
+                            : data[static_cast<size_t>(s * numChannels + ch)];
+                        const float v = muted ? 0.0f : raw * gainLinear;
+                        sysAudioScratch_[static_cast<size_t>(s * numChannels + ch)] = v;
+                        if (ch == 0) { l = v; peakL = juce::jmax(peakL, std::abs(v)); }
+                        if (ch == 1) { r = v; peakR = juce::jmax(peakR, std::abs(v)); }
+                    }
+                    if (numChannels == 1) { r = l; peakR = peakL; }
+                    sumLR += static_cast<double>(l) * r;
+                    sumLL += static_cast<double>(l) * l;
+                    sumRR += static_cast<double>(r) * r;
+                }
+
+                transport.pushAudioInterleaved(sysAudioScratch_.data(), numFrames, numChannels);
+
+                const double denom = std::sqrt(sumLL * sumRR);
+                const float corr = denom > 1e-9 ? static_cast<float>(sumLR / denom) : 1.0f;
+                meterPeakL.store(peakL, std::memory_order_relaxed);
+                meterPeakR.store(peakR, std::memory_order_relaxed);
+                meterCorrelation.store(corr, std::memory_order_relaxed);
+            }, sysSr, sysCh);
+            return;
+        }
+    }
+
     if (isTx)
         transport.startSender(cfg);
     else
@@ -1999,6 +2693,8 @@ void ${targetName}AudioProcessor::startStream() {
 
 void ${targetName}AudioProcessor::stopStream() {
     wantRunning_.store(false, std::memory_order_relaxed);
+    systemCaptureStreaming_.store(false, std::memory_order_release);
+    systemCapture_.stop();
     transport.stopTransport();
 }
 
@@ -2015,6 +2711,8 @@ void ${targetName}AudioProcessor::prepareToPlay(double sampleRate, int samplesPe
 }
 
 void ${targetName}AudioProcessor::releaseResources() {
+    systemCaptureStreaming_.store(false, std::memory_order_release);
+    systemCapture_.stop();
     transport.stopTransport();
 }
 
@@ -2080,6 +2778,13 @@ void ${targetName}AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     double sumLR = 0.0, sumLL = 0.0, sumRR = 0.0;
 
     if (isTx) {
+        // When PC system loopback is active on Standalone, the WASAPI capture thread
+        // owns FIFO writes and meters exclusively. Clear host output to prevent feedback.
+        if (systemCaptureStreaming_.load(std::memory_order_acquire)) {
+            buffer.clear();
+            return;
+        }
+
         const bool txActive = transport.isRunning() && transport.isSender();
         const int txCh = juce::jlimit(1, juce::jmin(4, numChannels),
                                       txActive ? transport.getActiveTxChannels() : getSelectedChannels());
@@ -2237,6 +2942,7 @@ private:
     juce::ToggleButton asrcButton_;
     juce::ToggleButton dscpButton_;
     juce::ToggleButton discoveryButton_;
+    juce::ToggleButton systemAudioButton_;
 
     // APVTS attachments (declared AFTER controls so they destruct first)
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> codecAttach_;
@@ -2252,6 +2958,7 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> asrcAttach_;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> dscpAttach_;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> discoveryAttach_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> systemAudioAttach_;
 
     // Meter & telemetry state
     float displayPeakL_ = 0.0f;
@@ -2330,8 +3037,8 @@ ${targetName}AudioProcessorEditor::${targetName}AudioProcessorEditor(${targetNam
     // Scenario preset buttons
     const char* presetLabels[4] = {
         "Кабель 1 Gbps (PCM24)",
-        "Wi-Fi без втрат (FLAC)",
-        "Opus 256 кбіт/с (Wi-Fi)",
+        "Wi-Fi Економ (ADPCM)",
+        "Wi-Fi 48к (Opus 128)",
         "4 канали (PCM16)"
     };
     for (size_t i = 0; i < presetButtons_.size(); ++i) {
@@ -2408,8 +3115,10 @@ ${targetName}AudioProcessorEditor::${targetName}AudioProcessorEditor(${targetNam
     codecBox_.addItemList({
         tr("PCM 24-біт"),
         tr("PCM 16-біт"),
-        tr("FLAC (без втрат)"),
-        tr("Opus Low-Delay")
+        tr("FLAC (-> PCM24)"),
+        tr("Opus Low-Delay"),
+        tr("ADPCM 4:1 (Wi-Fi)"),
+        tr("µ-law 8-біт (швидк.)")
     }, 1);
     codecBox_.onChange = [this] {
         if (uiReady_ && processor_.isStreamRunning()) processor_.startStream();
@@ -2422,7 +3131,8 @@ ${targetName}AudioProcessorEditor::${targetName}AudioProcessorEditor(${targetNam
         tr("64 семпл."),
         tr("128 семпл."),
         tr("256 семпл."),
-        tr("512 семпл.")
+        tr("512 семпл."),
+        tr("1024 семпл.")
     }, 1);
     bufferBox_.onChange = [this] {
         if (uiReady_ && processor_.isStreamRunning()) processor_.startStream();
@@ -2436,7 +3146,9 @@ ${targetName}AudioProcessorEditor::${targetName}AudioProcessorEditor(${targetNam
         tr("2 пак."),
         tr("3 пак."),
         tr("4 пак."),
-        tr("6 пак.")
+        tr("6 пак."),
+        tr("8 пак."),
+        tr("12 пак.")
     }, 1);
     jitterBox_.onChange = [this] {
         if (uiReady_ && processor_.isStreamRunning()) processor_.startStream();
@@ -2490,11 +3202,27 @@ ${targetName}AudioProcessorEditor::${targetName}AudioProcessorEditor(${targetNam
     dscpButton_.onClick = [this] { if (uiReady_ && processor_.isStreamRunning()) processor_.startStream(); };
     discoveryButton_.onClick = [this] { if (uiReady_ && processor_.isStreamRunning()) processor_.startStream(); };
 
+    systemAudioButton_.setButtonText(tr("Звук ПК (Loopback)"));
+    styleToggle(systemAudioButton_);
+    const bool canCapturePc = processor_.isStandaloneApp() && processor_.isSystemAudioSupported();
+    systemAudioButton_.setEnabled(canCapturePc);
+    systemAudioButton_.setTooltip(
+        canCapturePc
+            ? tr("Захоплювати весь звук ПК (браузер, плеєр, ігри) без віртуального кабелю — у режимі TX")
+            : (processor_.isStandaloneApp()
+                ? tr("На цій ОС системне захоплення недоступне (використовуйте Windows або BlackHole)")
+                : tr("Доступно в окремій десктопній програмі LanBridge Standalone"))
+    );
+    systemAudioButton_.onClick = [this] {
+        if (uiReady_ && processor_.isStreamRunning()) processor_.startStream();
+    };
+
     addAndMakeVisible(muteButton_);
     addAndMakeVisible(fecButton_);
     addAndMakeVisible(asrcButton_);
     addAndMakeVisible(dscpButton_);
     addAndMakeVisible(discoveryButton_);
+    addAndMakeVisible(systemAudioButton_);
 
     // Wire APVTS attachments so EVERY control drives real DSP parameters
     codecAttach_      = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "codec", codecBox_);
@@ -2510,6 +3238,7 @@ ${targetName}AudioProcessorEditor::${targetName}AudioProcessorEditor(${targetNam
     asrcAttach_       = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "asrc", asrcButton_);
     dscpAttach_       = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "dscp", dscpButton_);
     discoveryAttach_  = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "discovery", discoveryButton_);
+    systemAudioAttach_ = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "systemAudio", systemAudioButton_);
 
     uiReady_ = true;
     startTimerHz(30);
@@ -2586,10 +3315,11 @@ void ${targetName}AudioProcessorEditor::setTransportMode(int transportIdx) {
 void ${targetName}AudioProcessorEditor::handlePresetClick(int presetIndex) {
     const juce::String curHost = hostEditor_.getText().trim();
     const bool isCurMulti = curHost.startsWith("239.") || curHost.startsWith("224.");
-    if (presetIndex == 2 && isCurMulti) {
+    const bool wantsUnicast = (presetIndex == 1 || presetIndex == 2);
+    if (wantsUnicast && isCurMulti) {
         hostEditor_.setText("192.168.1.50", juce::dontSendNotification);
         hostEditor_.repaint();
-    } else if (presetIndex != 2 && !isCurMulti) {
+    } else if (!wantsUnicast && !isCurMulti) {
         hostEditor_.setText("239.255.10.10", juce::dontSendNotification);
         hostEditor_.repaint();
     }
@@ -2608,8 +3338,8 @@ void ${targetName}AudioProcessorEditor::handlePresetClick(int presetIndex) {
 
     const char* names[4] = {
         "Пресет: Кабель 1 Gbps",
-        "Пресет: Wi-Fi без втрат (FLAC)",
-        "Пресет: Opus 256 кбіт/с",
+        "Пресет: Wi-Fi Економ (ADPCM + Unicast)",
+        "Пресет: Opus 128 кбіт/с (Unicast)",
         "Пресет: 4 канали (PCM16)"
     };
     feedbackText_ = tr(names[juce::jlimit(0, 3, presetIndex)]);
@@ -2700,8 +3430,8 @@ void ${targetName}AudioProcessorEditor::timerCallback() {
     const int chIdx = static_cast<int>(processor_.apvts.getRawParameterValue("channels")->load());
     const bool presetActive[4] = {
         codecIdx == 0 && bufIdx == 1 && chIdx == 1,
-        codecIdx == 2 && bufIdx == 2 && chIdx == 1,
-        codecIdx == 3 && bufIdx == 2 && chIdx == 1,
+        codecIdx == 4 && bufIdx == 4 && chIdx == 1,
+        codecIdx == 3 && bufIdx == 3 && chIdx == 1,
         codecIdx == 1 && bufIdx == 2 && chIdx == 2
     };
     for (size_t i = 0; i < presetButtons_.size(); ++i) {
@@ -2768,8 +3498,11 @@ void ${targetName}AudioProcessorEditor::paint(juce::Graphics& g) {
     g.setColour(running ? (isTx ? kAccent : kGreen) : kRed);
     g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
     const juce::String encBadge = processor_.transport.isEncryptionEnabled() ? tr(" ШИФР.") : tr(" ВІДКР.");
+    const juce::String modePrefix = isTx
+        ? (processor_.isSystemAudioActive() ? tr("TX ПК [") : "TX [")
+        : "RX [";
     const juce::String statusText = running
-        ? (isTx ? "TX [" : "RX [") + idBadge + encBadge + (isTx ? "] -> " : "] <- ")
+        ? modePrefix + idBadge + encBadge + (isTx ? "] -> " : "] <- ")
             + processor_.transport.getActiveHost() + ":" + juce::String(processor_.transport.getActivePort())
         : tr("ЗУПИНЕНО");
     g.drawText(statusText, 20, 33, 486, 16, juce::Justification::left);
@@ -2788,7 +3521,7 @@ void ${targetName}AudioProcessorEditor::paint(juce::Graphics& g) {
     g.drawText(tr("IP цього ПК: ") + localIpText_, 300, 138, 524, 20, juce::Justification::right);
 
     g.setColour(kTextDim);
-    g.drawText(tr("Режим мережевого транспорту (для Wi-Fi краще Unicast)"), 374, 166, 450, 16, juce::Justification::right);
+    g.drawText(tr("Для Wi-Fi краще Unicast"), 580, 166, 244, 16, juce::Justification::right);
     g.drawText(tr("IP / Multicast адреса"), 36, 192, 196, 14, juce::Justification::left);
     g.drawText(tr("UDP Порт"), 240, 192, 76, 14, juce::Justification::left);
     g.drawText(tr("Імʼя / фільтр (* = будь-який)"), 324, 192, 206, 14, juce::Justification::left);
@@ -2933,8 +3666,21 @@ void ${targetName}AudioProcessorEditor::paint(juce::Graphics& g) {
             + tr(" Б перевищує 1472 Б. Зменште буфер або оберіть FLAC / PCM16."));
     }
 
-    if (m.opusRateWarning) {
-        drawDiag(611, kAccent, tr("УВАГА Opus: поточна частота хоста не 48 кГц — перемкніть на 48 кГц або оберіть PCM."));
+    const int codecIdxDiag = static_cast<int>(processor_.apvts.getRawParameterValue("codec")->load());
+    const uint64_t droppedDiag = processor_.transport.getDroppedPackets();
+    const juce::String sysErr = processor_.getSystemAudioError();
+    if (processor_.getSelectedTransportMode() == 0 && droppedDiag > 20) {
+        drawDiag(611, kRed, tr("ВТРАТИ НА MULTICAST: Wi-Fi ріже multicast! Перемкніть TX і RX на Unicast (IP приймача)."));
+    } else if (isTx && processor_.isSystemAudioActive() && sysErr.isNotEmpty()) {
+        drawDiag(611, kRed, tr("Звук ПК (Loopback): ") + sysErr);
+    } else if (isTx && processor_.isSystemAudioActive()) {
+        drawDiag(611, kGreen, tr("Захоплення звуку ПК (WASAPI Loopback): ")
+            + juce::String(processor_.getCurrentSampleRate() / 1000.0, 1) + tr(" кГц · ")
+            + juce::String(processor_.getHostChannels()) + tr(" кан. — весь звук Windows йде в ефір."));
+    } else if (m.opusRateWarning) {
+        drawDiag(611, kAccent, tr("УВАГА Opus: частота не 48 кГц — оберіть ADPCM 4:1 або µ-law для Wi-Fi на 44.1 кГц."));
+    } else if (codecIdxDiag == 2) {
+        drawDiag(611, kAccent, tr("FLAC зараз передається як PCM24 (~2.1 Мбіт/с). Для Wi-Fi оберіть ADPCM 4:1 або µ-law."));
     } else if (m.requestedChannels > m.activeChannels) {
         drawDiag(611, kAccent, tr("Канали: обрано ") + juce::String(m.requestedChannels)
             + tr(" кан., але хост надає ") + juce::String(m.activeChannels) + tr(" кан. (працює без помилок у ")
@@ -2990,6 +3736,7 @@ void ${targetName}AudioProcessorEditor::resized() {
     transportButtons_[0].setBounds(36, 162, 102, 24);
     transportButtons_[1].setBounds(144, 162, 102, 24);
     transportButtons_[2].setBounds(252, 162, 114, 24);
+    systemAudioButton_.setBounds(382, 162, 190, 24);
 
     hostEditor_.setBounds(36, 207, 196, 26);
     portEditor_.setBounds(240, 207, 76, 26);
@@ -3017,7 +3764,7 @@ void ${targetName}AudioProcessorEditor::resized() {
 }
 `;
 
-  const obsPluginC = "/*\n * obs-lanbridge.c — Standalone native OBS Studio low-latency LAN audio input source.\n * Protocol v3 (28-byte header): supports Stream Name (FNV-1a ID) filtering,\n * exact PacketCipher PSK decryption & tag verification, PCM24, PCM16, optional\n * Opus low-delay + PLC, multicast & unicast UDP, and live host/port/filter updates.\n */\n#include <obs-module.h>\n#include <util/platform.h>\n#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\n#if defined(LANBRIDGE_HAS_OPUS)\n  #include <opus.h>\n#endif\n\n#ifdef _WIN32\n  #ifndef WIN32_LEAN_AND_MEAN\n    #define WIN32_LEAN_AND_MEAN\n  #endif\n  #include <winsock2.h>\n  #include <ws2tcpip.h>\n  #include <iphlpapi.h>\n  #include <windows.h>\n  #ifdef _MSC_VER\n    #pragma comment(lib, \"iphlpapi.lib\")\n  #endif\n  typedef int lanb_socklen_t;\n  typedef int lanb_ssize_t;\n  typedef SOCKET lanb_socket_t;\n  #define LANB_INVALID_SOCK INVALID_SOCKET\n  #define lanb_close_sock closesocket\n#else\n  #include <sys/socket.h>\n  #include <sys/time.h>\n  #include <netinet/in.h>\n  #include <arpa/inet.h>\n  #include <ifaddrs.h>\n  #include <pthread.h>\n  #include <unistd.h>\n  typedef socklen_t lanb_socklen_t;\n  typedef ssize_t lanb_ssize_t;\n  typedef int lanb_socket_t;\n  #define LANB_INVALID_SOCK (-1)\n  #define lanb_close_sock close\n#endif\n\nOBS_DECLARE_MODULE()\nOBS_MODULE_USE_DEFAULT_LOCALE(\"obs-lanbridge\", \"en-US\")\n\nconst char *obs_module_description(void) {\n    return \"LanBridge low-latency LAN audio receiver (PCM24 / PCM16 / Opus, Stream Name filter, PSK).\";\n}\n\n#define LANB_MAGIC          0x424E414Cu\n#define LANB_VERSION        3\n#define LANB_FLAG_ENCRYPTED 0x10\n#define LANB_TAG_BYTES      16\n#define LANB_MAX_PAYLOAD    1460\n\n#pragma pack(push, 1)\ntypedef struct lanb_header {\n    uint32_t magic;\n    uint8_t  version;\n    uint8_t  codec;\n    uint8_t  channels;\n    uint8_t  flags;\n    uint32_t stream_id;\n    uint32_t sequence;\n    uint32_t timestamp;\n    uint32_t sample_rate;\n    uint16_t num_frames;\n    uint16_t payload_bytes;\n} lanb_header_t;\n#pragma pack(pop)\n\nstruct lanbridge_source {\n    obs_source_t *source;\n#ifdef _WIN32\n    HANDLE thread;\n    bool wsa_started;\n#else\n    pthread_t thread;\n#endif\n    bool thread_started;\n    volatile bool active;\n    volatile uint32_t expected_stream_id;\n    volatile bool enc_enabled;\n    volatile uint64_t key0;\n    volatile uint64_t key1;\n    lanb_socket_t sock;\n    uint16_t port;\n    uint32_t last_seq;\n    bool has_last_seq;\n    char multicast_ip[64];\n    char stream_name[64];\n    char psk[128];\n#if defined(LANBRIDGE_HAS_OPUS)\n    OpusDecoder *opus_dec;\n    uint32_t opus_rate;\n    uint8_t opus_ch;\n#endif\n};\n\nstatic void lanb_copy_trimmed(char *dst, size_t dst_size, const char *src) {\n    if (!dst || dst_size == 0) return;\n    dst[0] = '\\0';\n    if (!src) return;\n    while (*src == ' ' || *src == '\\t' || *src == '\\r' || *src == '\\n') ++src;\n    size_t len = strlen(src);\n    while (len > 0 && (src[len - 1] == ' ' || src[len - 1] == '\\t'\n                       || src[len - 1] == '\\r' || src[len - 1] == '\\n')) {\n        --len;\n    }\n    if (len >= dst_size) len = dst_size - 1;\n    memcpy(dst, src, len);\n    dst[len] = '\\0';\n}\n\n/* Case-insensitive FNV-1a 32-bit hash matching lanbridge::hashStreamName.\n * Returns 0 for empty string or \"*\" (wildcard: accept any stream). */\nstatic uint32_t lanb_hash_stream_name(const char *name) {\n    if (!name) return 0;\n    while (*name == ' ' || *name == '\\t') ++name;\n    if (*name == '\\0' || (name[0] == '*' && (name[1] == '\\0' || name[1] == ' ')))\n        return 0;\n\n    uint32_t hash = 2166136261u;\n    for (const unsigned char *p = (const unsigned char *)name; *p != 0; ++p) {\n        unsigned char c = *p;\n        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);\n        hash ^= (uint32_t)c;\n        hash *= 16777619u;\n    }\n    return hash == 0 ? 1u : hash;\n}\n\nstatic bool lanb_is_multicast_ip(const char *ip) {\n    if (!ip) return false;\n    int first = atoi(ip);\n    return first >= 224 && first <= 239;\n}\n\n/* Exact match of lanbridge::PacketCipher (splitmix64 stream + 16-byte tag) */\nstatic uint64_t lanb_splitmix64(uint64_t *x) {\n    uint64_t z = (*x += 0x9e3779b97f4a7c15ULL);\n    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;\n    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;\n    return z ^ (z >> 31);\n}\n\nstatic void lanb_derive_keys(const char *psk, uint64_t *k0, uint64_t *k1, bool *enabled) {\n    uint64_t h1 = 0x9e3779b97f4a7c15ULL;\n    uint64_t h2 = 0xbf58476d1ce4e5b9ULL;\n    if (psk && psk[0] != '\\0') {\n        for (const unsigned char *p = (const unsigned char *)psk; *p != 0; ++p) {\n            h1 = (h1 ^ (uint64_t)(*p)) * 0x94d049bb133111ebULL;\n            h2 = (h2 ^ (uint64_t)(*p + 0x37)) * 0xd6e8feb86659fd93ULL;\n        }\n        *enabled = true;\n    } else {\n        *enabled = false;\n    }\n    *k0 = h1;\n    *k1 = h2;\n}\n\nstatic void lanb_xor_stream(uint8_t *data, size_t len, uint32_t seq, uint64_t k0) {\n    uint64_t state = k0 ^ ((uint64_t)seq * 0x9e3779b97f4a7c15ULL);\n    for (size_t i = 0; i < len; ) {\n        uint64_t ks = lanb_splitmix64(&state);\n        for (int b = 0; b < 8 && i < len; ++b, ++i) {\n            data[i] ^= (uint8_t)((ks >> (b * 8)) & 0xFF);\n        }\n    }\n}\n\nstatic uint64_t lanb_compute_tag(const uint8_t *data, size_t len, uint32_t seq, uint64_t seed) {\n    uint64_t acc = seed ^ (uint64_t)seq;\n    for (size_t i = 0; i < len; ++i) {\n        acc = (acc ^ (uint64_t)data[i]) * 0x100000001b3ULL;\n    }\n    return lanb_splitmix64(&acc);\n}\n\nstatic bool lanb_open_packet(uint8_t *payload, size_t sealed_len, uint32_t seq,\n                             uint64_t k0, uint64_t k1, size_t *out_len) {\n    if (sealed_len < LANB_TAG_BYTES) return false;\n    size_t body_len = sealed_len - LANB_TAG_BYTES;\n    uint64_t t0 = lanb_compute_tag(payload, body_len, seq, k0);\n    uint64_t t1 = lanb_compute_tag(payload, body_len, seq ^ 0xA5A5A5A5u, k1);\n    uint64_t rx0 = 0, rx1 = 0;\n    memcpy(&rx0, payload + body_len, 8);\n    memcpy(&rx1, payload + body_len + 8, 8);\n    if (((t0 ^ rx0) | (t1 ^ rx1)) != 0) return false;\n    lanb_xor_stream(payload, body_len, seq, k0);\n    *out_len = body_len;\n    return true;\n}\n\nstatic void lanb_rx_loop(struct lanbridge_source *ctx) {\n    uint8_t buf[2048];\n    float pcm_interleaved[4 * 1024];\n    float pcm_planar[4 * 1024];\n    uint64_t last_log_ns = 0;\n    uint64_t ok_pkts = 0;\n\n    while (ctx->active) {\n        lanb_ssize_t n = recvfrom(ctx->sock, (char *)buf, (int)sizeof(buf), 0, NULL, NULL);\n        if (n < (lanb_ssize_t)sizeof(lanb_header_t))\n            continue;\n\n        uint64_t now_ns = os_gettime_ns();\n        bool can_log = (now_ns - last_log_ns) > 2000000000ULL;\n\n        lanb_header_t hdr;\n        memcpy(&hdr, buf, sizeof(hdr));\n        if (hdr.magic != LANB_MAGIC) continue;\n\n        if (hdr.version != LANB_VERSION) {\n            if (can_log) {\n                blog(LOG_WARNING, \"[obs-lanbridge] DROP: protocol version %u (expected %u). Update Reaper plugin!\",\n                     (unsigned)hdr.version, (unsigned)LANB_VERSION);\n                last_log_ns = now_ns;\n            }\n            continue;\n        }\n        if (hdr.channels == 0 || hdr.channels > 4 || hdr.payload_bytes > LANB_MAX_PAYLOAD)\n            continue;\n\n        uint32_t expected_id = ctx->expected_stream_id;\n        if (expected_id != 0 && hdr.stream_id != expected_id) {\n            if (can_log) {\n                blog(LOG_INFO, \"[obs-lanbridge] IGNORE: stream_id #%08X != filter #%08X (\\\"%s\\\")\",\n                     (unsigned)hdr.stream_id, (unsigned)expected_id, ctx->stream_name);\n                last_log_ns = now_ns;\n            }\n            continue;\n        }\n\n        size_t payload_len = hdr.payload_bytes;\n        if ((size_t)n < sizeof(lanb_header_t) + payload_len)\n            continue;\n\n        uint8_t *payload = buf + sizeof(lanb_header_t);\n        bool pkt_encrypted = (hdr.flags & LANB_FLAG_ENCRYPTED) != 0;\n        bool local_enc = ctx->enc_enabled;\n        if (pkt_encrypted != local_enc) {\n            if (can_log) {\n                blog(LOG_WARNING, \"[obs-lanbridge] DROP: PSK mismatch (TX enc=%s, OBS enc=%s)\",\n                     pkt_encrypted ? \"ON\" : \"OFF\", local_enc ? \"ON\" : \"OFF\");\n                last_log_ns = now_ns;\n            }\n            continue;\n        }\n\n        if (pkt_encrypted) {\n            size_t plain_len = 0;\n            if (!lanb_open_packet(payload, payload_len, hdr.sequence,\n                                  ctx->key0, ctx->key1, &plain_len)) {\n                if (can_log) {\n                    blog(LOG_WARNING, \"[obs-lanbridge] DROP: PSK key does not match TX key\");\n                    last_log_ns = now_ns;\n                }\n                continue;\n            }\n            payload_len = plain_len;\n        }\n\n        uint32_t frames = hdr.num_frames;\n        if (frames == 0 || frames > 1024) continue;\n\n        /* Suppress duplicate / stale packets (e.g. multi-NIC multicast delivery),\n         * but resync cleanly when a sender restarts from sequence 0..3. */\n        if (ctx->has_last_seq) {\n            int32_t seq_diff = (int32_t)(hdr.sequence - ctx->last_seq);\n            bool tx_restart = (hdr.sequence < 4 && ctx->last_seq > 16);\n            if (seq_diff <= 0 && seq_diff > -64 && !tx_restart)\n                continue;\n        }\n\n#if defined(LANBRIDGE_HAS_OPUS)\n        if (hdr.codec == 3 && ctx->has_last_seq && hdr.sequence > ctx->last_seq + 1\n            && ctx->opus_dec && ctx->opus_rate == hdr.sample_rate && ctx->opus_ch == hdr.channels) {\n            int plc = opus_decode_float(ctx->opus_dec, NULL, 0, pcm_interleaved, (int)frames, 1);\n            if (plc > 0) {\n                for (int f = 0; f < plc; f++) {\n                    for (uint8_t ch = 0; ch < hdr.channels; ch++) {\n                        pcm_planar[ch * plc + f] = pcm_interleaved[f * hdr.channels + ch];\n                    }\n                }\n                struct obs_source_audio plc_out = {0};\n                for (uint8_t ch = 0; ch < hdr.channels; ch++)\n                    plc_out.data[ch] = (const uint8_t *)(pcm_planar + ch * plc);\n                plc_out.frames = (uint32_t)plc;\n                plc_out.samples_per_sec = hdr.sample_rate;\n                plc_out.speakers = (hdr.channels == 1) ? SPEAKERS_MONO\n                                 : (hdr.channels == 4 ? SPEAKERS_4POINT0 : SPEAKERS_STEREO);\n                plc_out.format = AUDIO_FORMAT_FLOAT_PLANAR;\n                plc_out.timestamp = os_gettime_ns();\n                obs_source_output_audio(ctx->source, &plc_out);\n            }\n        }\n#endif\n\n        if (hdr.codec == 0 || hdr.codec == 2) {\n            /* PCM 24-bit Lossless (codec 2 matches AudioCodec FLAC PCM24 fallback) */\n            size_t need = (size_t)frames * hdr.channels * 3;\n            if (payload_len < need) {\n                if (can_log) {\n                    blog(LOG_WARNING, \"[obs-lanbridge] DROP: codec=%u payload %zu < need %zu (FLAC stream? switch TX to PCM 24-bit or Opus)\",\n                         (unsigned)hdr.codec, payload_len, need);\n                    last_log_ns = now_ns;\n                }\n                continue;\n            }\n            for (uint32_t f = 0; f < frames; f++) {\n                for (uint8_t ch = 0; ch < hdr.channels; ch++) {\n                    size_t off = ((size_t)f * hdr.channels + ch) * 3;\n                    int32_t v = (int32_t)payload[off]\n                              | ((int32_t)payload[off + 1] << 8)\n                              | ((int32_t)payload[off + 2] << 16);\n                    if (v & 0x800000) v |= ~0xFFFFFF;\n                    pcm_planar[ch * frames + f] = (float)v / 8388608.0f;\n                }\n            }\n        } else if (hdr.codec == 1) {\n            /* PCM 16-bit Lossless */\n            size_t need = (size_t)frames * hdr.channels * 2;\n            if (payload_len < need) continue;\n            for (uint32_t f = 0; f < frames; f++) {\n                for (uint8_t ch = 0; ch < hdr.channels; ch++) {\n                    size_t off = ((size_t)f * hdr.channels + ch) * 2;\n                    int16_t s = (int16_t)((uint16_t)payload[off] | ((uint16_t)payload[off + 1] << 8));\n                    pcm_planar[ch * frames + f] = (float)s / 32768.0f;\n                }\n            }\n#if defined(LANBRIDGE_HAS_OPUS)\n        } else if (hdr.codec == 3) {\n            /* Opus Low-Delay */\n            if (!ctx->opus_dec || ctx->opus_rate != hdr.sample_rate || ctx->opus_ch != hdr.channels) {\n                if (ctx->opus_dec) opus_decoder_destroy(ctx->opus_dec);\n                int err = OPUS_OK;\n                ctx->opus_dec = opus_decoder_create((opus_int32)hdr.sample_rate, hdr.channels, &err);\n                ctx->opus_rate = hdr.sample_rate;\n                ctx->opus_ch = hdr.channels;\n            }\n            if (!ctx->opus_dec) continue;\n            int decoded = opus_decode_float(ctx->opus_dec, payload, (opus_int32)payload_len,\n                                            pcm_interleaved, (int)frames, 0);\n            if (decoded <= 0) continue;\n            frames = (uint32_t)decoded;\n            for (uint32_t f = 0; f < frames; f++) {\n                for (uint8_t ch = 0; ch < hdr.channels; ch++) {\n                    pcm_planar[ch * frames + f] = pcm_interleaved[f * hdr.channels + ch];\n                }\n            }\n#endif\n        } else {\n            continue;\n        }\n\n        ctx->last_seq = hdr.sequence;\n        ctx->has_last_seq = true;\n\n        struct obs_source_audio out = {0};\n        for (uint8_t ch = 0; ch < hdr.channels; ch++) {\n            out.data[ch] = (const uint8_t *)(pcm_planar + ch * frames);\n        }\n        out.frames = frames;\n        out.samples_per_sec = hdr.sample_rate;\n        out.speakers = (hdr.channels == 1) ? SPEAKERS_MONO\n                     : (hdr.channels == 4 ? SPEAKERS_4POINT0 : SPEAKERS_STEREO);\n        out.format = AUDIO_FORMAT_FLOAT_PLANAR;\n        out.timestamp = os_gettime_ns();\n\n        obs_source_output_audio(ctx->source, &out);\n        ++ok_pkts;\n        if (ok_pkts == 1) {\n            blog(LOG_INFO, \"[obs-lanbridge] RX OK: first packet! codec=%u sr=%u ch=%u frames=%u id=#%08X\",\n                 (unsigned)hdr.codec, (unsigned)hdr.sample_rate, (unsigned)hdr.channels,\n                 (unsigned)frames, (unsigned)hdr.stream_id);\n        }\n    }\n}\n\n#ifdef _WIN32\nstatic DWORD WINAPI lanbridge_rx_thread(LPVOID data) {\n    lanb_rx_loop((struct lanbridge_source *)data);\n    return 0;\n}\n#else\nstatic void *lanbridge_rx_thread(void *data) {\n    lanb_rx_loop((struct lanbridge_source *)data);\n    return NULL;\n}\n#endif\n\nstatic void lanb_stop_worker(struct lanbridge_source *ctx) {\n    ctx->active = false;\n    if (ctx->sock != LANB_INVALID_SOCK) {\n        lanb_close_sock(ctx->sock);\n        ctx->sock = LANB_INVALID_SOCK;\n    }\n    if (ctx->thread_started) {\n#ifdef _WIN32\n        WaitForSingleObject(ctx->thread, 1500);\n        CloseHandle(ctx->thread);\n        ctx->thread = NULL;\n#else\n        pthread_join(ctx->thread, NULL);\n#endif\n        ctx->thread_started = false;\n    }\n}\n\nstatic void lanb_start_worker(struct lanbridge_source *ctx) {\n    lanb_stop_worker(ctx);\n    ctx->has_last_seq = false;\n\n    ctx->sock = socket(AF_INET, SOCK_DGRAM, 0);\n    if (ctx->sock == LANB_INVALID_SOCK) {\n        blog(LOG_ERROR, \"[obs-lanbridge] Failed to create UDP socket\");\n        return;\n    }\n\n    int reuse = 1;\n    setsockopt(ctx->sock, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof(reuse));\n\n    int rcvbuf = 262144;\n    setsockopt(ctx->sock, SOL_SOCKET, SO_RCVBUF, (const char *)&rcvbuf, sizeof(rcvbuf));\n\n#ifdef _WIN32\n    DWORD timeout_ms = 200;\n    setsockopt(ctx->sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout_ms, sizeof(timeout_ms));\n#else\n    struct timeval tv;\n    tv.tv_sec = 0;\n    tv.tv_usec = 200000;\n    setsockopt(ctx->sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));\n#endif\n\n    struct sockaddr_in addr;\n    memset(&addr, 0, sizeof(addr));\n    addr.sin_family = AF_INET;\n    addr.sin_addr.s_addr = htonl(INADDR_ANY);\n    addr.sin_port = htons(ctx->port);\n    if (bind(ctx->sock, (struct sockaddr *)&addr, (lanb_socklen_t)sizeof(addr)) != 0) {\n        blog(LOG_ERROR, \"[obs-lanbridge] Failed to bind UDP port %u\", (unsigned)ctx->port);\n        lanb_close_sock(ctx->sock);\n        ctx->sock = LANB_INVALID_SOCK;\n        return;\n    }\n\n    if (lanb_is_multicast_ip(ctx->multicast_ip)) {\n        struct in_addr maddr;\n        if (inet_pton(AF_INET, ctx->multicast_ip, &maddr) == 1) {\n            int joined = 0;\n            struct ip_mreq mreq;\n            memset(&mreq, 0, sizeof(mreq));\n            mreq.imr_multiaddr = maddr;\n            mreq.imr_interface.s_addr = htonl(INADDR_ANY);\n            if (setsockopt(ctx->sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&mreq, sizeof(mreq)) == 0) {\n                ++joined;\n            }\n\n#ifdef _WIN32\n            ULONG buf_len = 16384;\n            PIP_ADAPTER_ADDRESSES addrs = (PIP_ADAPTER_ADDRESSES)malloc(buf_len);\n            if (addrs) {\n                ULONG ret = GetAdaptersAddresses(\n                    AF_INET,\n                    GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,\n                    NULL, addrs, &buf_len);\n                if (ret == ERROR_BUFFER_OVERFLOW) {\n                    free(addrs);\n                    addrs = (PIP_ADAPTER_ADDRESSES)malloc(buf_len);\n                    if (addrs) {\n                        ret = GetAdaptersAddresses(\n                            AF_INET,\n                            GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,\n                            NULL, addrs, &buf_len);\n                    }\n                }\n                if (ret == NO_ERROR && addrs) {\n                    for (PIP_ADAPTER_ADDRESSES aa = addrs; aa != NULL; aa = aa->Next) {\n                        if (aa->OperStatus != IfOperStatusUp) continue;\n                        for (PIP_ADAPTER_UNICAST_ADDRESS ua = aa->FirstUnicastAddress; ua != NULL; ua = ua->Next) {\n                            if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) continue;\n                            struct sockaddr_in *sin = (struct sockaddr_in *)ua->Address.lpSockaddr;\n                            uint32_t hip = ntohl(sin->sin_addr.s_addr);\n                            unsigned o0 = (hip >> 24) & 0xFFu;\n                            unsigned o1 = (hip >> 16) & 0xFFu;\n                            if (o0 == 0 || o0 == 127 || o0 >= 224) continue;\n                            if (o0 == 169 && o1 == 254) continue; /* skip APIPA/link-local */\n                            memset(&mreq, 0, sizeof(mreq));\n                            mreq.imr_multiaddr = maddr;\n                            mreq.imr_interface = sin->sin_addr;\n                            if (setsockopt(ctx->sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&mreq, sizeof(mreq)) == 0) {\n                                ++joined;\n                            }\n                        }\n                    }\n                }\n                free(addrs);\n            }\n#else\n            struct ifaddrs *ifap = NULL;\n            if (getifaddrs(&ifap) == 0 && ifap) {\n                for (struct ifaddrs *ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {\n                    if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;\n                    struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;\n                    uint32_t hip = ntohl(sin->sin_addr.s_addr);\n                    unsigned o0 = (hip >> 24) & 0xFFu;\n                    unsigned o1 = (hip >> 16) & 0xFFu;\n                    if (o0 == 0 || o0 == 127 || o0 >= 224) continue;\n                    if (o0 == 169 && o1 == 254) continue; /* skip link-local */\n                    memset(&mreq, 0, sizeof(mreq));\n                    mreq.imr_multiaddr = maddr;\n                    mreq.imr_interface = sin->sin_addr;\n                    if (setsockopt(ctx->sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&mreq, sizeof(mreq)) == 0) {\n                        ++joined;\n                    }\n                }\n                freeifaddrs(ifap);\n            }\n#endif\n\n            if (joined == 0) {\n                blog(LOG_WARNING, \"[obs-lanbridge] IP_ADD_MEMBERSHIP failed for %s\", ctx->multicast_ip);\n            } else {\n                blog(LOG_INFO, \"[obs-lanbridge] Joined multicast %s (%d join(s))\", ctx->multicast_ip, joined);\n            }\n        }\n    }\n\n    ctx->active = true;\n#ifdef _WIN32\n    ctx->thread = CreateThread(NULL, 0, lanbridge_rx_thread, ctx, 0, NULL);\n    ctx->thread_started = (ctx->thread != NULL);\n#else\n    ctx->thread_started = (pthread_create(&ctx->thread, NULL, lanbridge_rx_thread, ctx) == 0);\n#endif\n    blog(LOG_INFO, \"[obs-lanbridge] Listening on %s:%u (stream=\\\"%s\\\" id=#%08X enc=%s)\",\n         ctx->multicast_ip, (unsigned)ctx->port,\n         ctx->stream_name[0] ? ctx->stream_name : \"*\",\n         (unsigned)ctx->expected_stream_id,\n         ctx->enc_enabled ? \"ON\" : \"OFF\");\n}\n\nstatic const char *lanb_get_name(void *unused) {\n    UNUSED_PARAMETER(unused);\n    return \"LanBridge Audio Input\";\n}\n\nstatic obs_properties_t *lanb_properties(void *unused) {\n    UNUSED_PARAMETER(unused);\n    obs_properties_t *props = obs_properties_create();\n    obs_properties_add_text(props, \"host\", \"Multicast / Sender IP\", OBS_TEXT_DEFAULT);\n    obs_properties_add_int(props, \"port\", \"UDP Port\", 1024, 65535, 1);\n    obs_properties_add_text(props, \"stream_name\", \"Stream Name Filter (empty or * = any)\", OBS_TEXT_DEFAULT);\n    obs_properties_add_text(props, \"psk\", \"Encryption Key / PSK (optional, any length)\", OBS_TEXT_PASSWORD);\n    return props;\n}\n\nstatic void lanb_defaults(obs_data_t *settings) {\n    obs_data_set_default_string(settings, \"host\", \"239.255.10.10\");\n    obs_data_set_default_int(settings, \"port\", 49160);\n    obs_data_set_default_string(settings, \"stream_name\", \"\");\n    obs_data_set_default_string(settings, \"psk\", \"\");\n}\n\nstatic void lanb_apply_filter_and_key(struct lanbridge_source *ctx, obs_data_t *settings) {\n    lanb_copy_trimmed(ctx->stream_name, sizeof(ctx->stream_name),\n                      obs_data_get_string(settings, \"stream_name\"));\n    ctx->expected_stream_id = lanb_hash_stream_name(ctx->stream_name);\n\n    lanb_copy_trimmed(ctx->psk, sizeof(ctx->psk), obs_data_get_string(settings, \"psk\"));\n    uint64_t k0 = 0, k1 = 0;\n    bool enc = false;\n    lanb_derive_keys(ctx->psk, &k0, &k1, &enc);\n    ctx->key0 = k0;\n    ctx->key1 = k1;\n    ctx->enc_enabled = enc;\n}\n\nstatic void lanb_update(void *data, obs_data_t *settings) {\n    struct lanbridge_source *ctx = data;\n    char new_host[64];\n    lanb_copy_trimmed(new_host, sizeof(new_host), obs_data_get_string(settings, \"host\"));\n    if (new_host[0] == '\\0') strcpy(new_host, \"239.255.10.10\");\n    uint16_t new_port = (uint16_t)obs_data_get_int(settings, \"port\");\n    if (new_port < 1024) new_port = 49160;\n\n    bool net_changed = (strcmp(new_host, ctx->multicast_ip) != 0) || (new_port != ctx->port);\n    lanb_apply_filter_and_key(ctx, settings);\n\n    if (net_changed) {\n        strcpy(ctx->multicast_ip, new_host);\n        ctx->port = new_port;\n        lanb_start_worker(ctx);\n    } else {\n        blog(LOG_INFO, \"[obs-lanbridge] Updated filter=\\\"%s\\\" (#%08X) enc=%s\",\n             ctx->stream_name[0] ? ctx->stream_name : \"*\",\n             (unsigned)ctx->expected_stream_id,\n             ctx->enc_enabled ? \"ON\" : \"OFF\");\n    }\n}\n\nstatic void *lanb_create(obs_data_t *settings, obs_source_t *source) {\n    struct lanbridge_source *ctx = bzalloc(sizeof(*ctx));\n    ctx->source = source;\n    ctx->sock = LANB_INVALID_SOCK;\n#ifdef _WIN32\n    WSADATA wsa;\n    ctx->wsa_started = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);\n#endif\n    lanb_copy_trimmed(ctx->multicast_ip, sizeof(ctx->multicast_ip),\n                      obs_data_get_string(settings, \"host\"));\n    if (ctx->multicast_ip[0] == '\\0') strcpy(ctx->multicast_ip, \"239.255.10.10\");\n    long long p = obs_data_get_int(settings, \"port\");\n    ctx->port = (uint16_t)((p >= 1024 && p <= 65535) ? p : 49160);\n\n    lanb_apply_filter_and_key(ctx, settings);\n    lanb_start_worker(ctx);\n    return ctx;\n}\n\nstatic void lanb_destroy(void *data) {\n    struct lanbridge_source *ctx = data;\n    lanb_stop_worker(ctx);\n#if defined(LANBRIDGE_HAS_OPUS)\n    if (ctx->opus_dec) opus_decoder_destroy(ctx->opus_dec);\n#endif\n#ifdef _WIN32\n    if (ctx->wsa_started) WSACleanup();\n#endif\n    bfree(ctx);\n}\n\nstatic struct obs_source_info lanbridge_source_info = {\n    .id = \"lanbridge_audio_input\",\n    .type = OBS_SOURCE_TYPE_INPUT,\n    .output_flags = OBS_SOURCE_AUDIO,\n    .get_name = lanb_get_name,\n    .create = lanb_create,\n    .destroy = lanb_destroy,\n    .update = lanb_update,\n    .get_properties = lanb_properties,\n    .get_defaults = lanb_defaults,\n};\n\nbool obs_module_load(void) {\n    obs_register_source(&lanbridge_source_info);\n    return true;\n}\n";
+  const obsPluginC = "/*\n * obs-lanbridge.c — Standalone native OBS Studio low-latency LAN audio input source.\n * Protocol v3 (28-byte header): supports Stream Name (FNV-1a ID) filtering,\n * exact PacketCipher PSK decryption & tag verification, PCM24, PCM16, optional\n * Opus low-delay + PLC, multicast & unicast UDP, and live host/port/filter updates.\n */\n#include <obs-module.h>\n#include <util/platform.h>\n#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\n#if defined(LANBRIDGE_HAS_OPUS)\n  #include <opus.h>\n#endif\n\n#ifdef _WIN32\n  #ifndef WIN32_LEAN_AND_MEAN\n    #define WIN32_LEAN_AND_MEAN\n  #endif\n  #include <winsock2.h>\n  #include <ws2tcpip.h>\n  #include <iphlpapi.h>\n  #include <windows.h>\n  #ifdef _MSC_VER\n    #pragma comment(lib, \"iphlpapi.lib\")\n  #endif\n  typedef int lanb_socklen_t;\n  typedef int lanb_ssize_t;\n  typedef SOCKET lanb_socket_t;\n  #define LANB_INVALID_SOCK INVALID_SOCKET\n  #define lanb_close_sock closesocket\n#else\n  #include <sys/socket.h>\n  #include <sys/time.h>\n  #include <netinet/in.h>\n  #include <arpa/inet.h>\n  #include <ifaddrs.h>\n  #include <pthread.h>\n  #include <unistd.h>\n  typedef socklen_t lanb_socklen_t;\n  typedef ssize_t lanb_ssize_t;\n  typedef int lanb_socket_t;\n  #define LANB_INVALID_SOCK (-1)\n  #define lanb_close_sock close\n#endif\n\nOBS_DECLARE_MODULE()\nOBS_MODULE_USE_DEFAULT_LOCALE(\"obs-lanbridge\", \"en-US\")\n\nconst char *obs_module_description(void) {\n    return \"LanBridge low-latency LAN audio receiver (PCM24 / PCM16 / Opus, Stream Name filter, PSK).\";\n}\n\n#define LANB_MAGIC          0x424E414Cu\n#define LANB_VERSION        3\n#define LANB_FLAG_ENCRYPTED 0x10\n#define LANB_TAG_BYTES      16\n#define LANB_MAX_PAYLOAD    1460\n\n#pragma pack(push, 1)\ntypedef struct lanb_header {\n    uint32_t magic;\n    uint8_t  version;\n    uint8_t  codec;\n    uint8_t  channels;\n    uint8_t  flags;\n    uint32_t stream_id;\n    uint32_t sequence;\n    uint32_t timestamp;\n    uint32_t sample_rate;\n    uint16_t num_frames;\n    uint16_t payload_bytes;\n} lanb_header_t;\n#pragma pack(pop)\n\nstruct lanbridge_source {\n    obs_source_t *source;\n#ifdef _WIN32\n    HANDLE thread;\n    bool wsa_started;\n#else\n    pthread_t thread;\n#endif\n    bool thread_started;\n    volatile bool active;\n    volatile uint32_t expected_stream_id;\n    volatile bool enc_enabled;\n    volatile uint64_t key0;\n    volatile uint64_t key1;\n    lanb_socket_t sock;\n    uint16_t port;\n    uint32_t last_seq;\n    bool has_last_seq;\n    char multicast_ip[64];\n    char stream_name[64];\n    char psk[128];\n#if defined(LANBRIDGE_HAS_OPUS)\n    OpusDecoder *opus_dec;\n    uint32_t opus_rate;\n    uint8_t opus_ch;\n#endif\n};\n\nstatic void lanb_copy_trimmed(char *dst, size_t dst_size, const char *src) {\n    if (!dst || dst_size == 0) return;\n    dst[0] = '\\0';\n    if (!src) return;\n    while (*src == ' ' || *src == '\\t' || *src == '\\r' || *src == '\\n') ++src;\n    size_t len = strlen(src);\n    while (len > 0 && (src[len - 1] == ' ' || src[len - 1] == '\\t'\n                       || src[len - 1] == '\\r' || src[len - 1] == '\\n')) {\n        --len;\n    }\n    if (len >= dst_size) len = dst_size - 1;\n    memcpy(dst, src, len);\n    dst[len] = '\\0';\n}\n\n/* Case-insensitive FNV-1a 32-bit hash matching lanbridge::hashStreamName.\n * Returns 0 for empty string or \"*\" (wildcard: accept any stream). */\nstatic uint32_t lanb_hash_stream_name(const char *name) {\n    if (!name) return 0;\n    while (*name == ' ' || *name == '\\t') ++name;\n    if (*name == '\\0' || (name[0] == '*' && (name[1] == '\\0' || name[1] == ' ')))\n        return 0;\n\n    uint32_t hash = 2166136261u;\n    for (const unsigned char *p = (const unsigned char *)name; *p != 0; ++p) {\n        unsigned char c = *p;\n        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);\n        hash ^= (uint32_t)c;\n        hash *= 16777619u;\n    }\n    return hash == 0 ? 1u : hash;\n}\n\nstatic bool lanb_is_multicast_ip(const char *ip) {\n    if (!ip) return false;\n    int first = atoi(ip);\n    return first >= 224 && first <= 239;\n}\n\n/* Exact match of lanbridge::PacketCipher (splitmix64 stream + 16-byte tag) */\nstatic uint64_t lanb_splitmix64(uint64_t *x) {\n    uint64_t z = (*x += 0x9e3779b97f4a7c15ULL);\n    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;\n    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;\n    return z ^ (z >> 31);\n}\n\nstatic void lanb_derive_keys(const char *psk, uint64_t *k0, uint64_t *k1, bool *enabled) {\n    uint64_t h1 = 0x9e3779b97f4a7c15ULL;\n    uint64_t h2 = 0xbf58476d1ce4e5b9ULL;\n    if (psk && psk[0] != '\\0') {\n        for (const unsigned char *p = (const unsigned char *)psk; *p != 0; ++p) {\n            h1 = (h1 ^ (uint64_t)(*p)) * 0x94d049bb133111ebULL;\n            h2 = (h2 ^ (uint64_t)(*p + 0x37)) * 0xd6e8feb86659fd93ULL;\n        }\n        *enabled = true;\n    } else {\n        *enabled = false;\n    }\n    *k0 = h1;\n    *k1 = h2;\n}\n\nstatic void lanb_xor_stream(uint8_t *data, size_t len, uint32_t seq, uint64_t k0) {\n    uint64_t state = k0 ^ ((uint64_t)seq * 0x9e3779b97f4a7c15ULL);\n    for (size_t i = 0; i < len; ) {\n        uint64_t ks = lanb_splitmix64(&state);\n        for (int b = 0; b < 8 && i < len; ++b, ++i) {\n            data[i] ^= (uint8_t)((ks >> (b * 8)) & 0xFF);\n        }\n    }\n}\n\nstatic uint64_t lanb_compute_tag(const uint8_t *data, size_t len, uint32_t seq, uint64_t seed) {\n    uint64_t acc = seed ^ (uint64_t)seq;\n    for (size_t i = 0; i < len; ++i) {\n        acc = (acc ^ (uint64_t)data[i]) * 0x100000001b3ULL;\n    }\n    return lanb_splitmix64(&acc);\n}\n\nstatic bool lanb_open_packet(uint8_t *payload, size_t sealed_len, uint32_t seq,\n                             uint64_t k0, uint64_t k1, size_t *out_len) {\n    if (sealed_len < LANB_TAG_BYTES) return false;\n    size_t body_len = sealed_len - LANB_TAG_BYTES;\n    uint64_t t0 = lanb_compute_tag(payload, body_len, seq, k0);\n    uint64_t t1 = lanb_compute_tag(payload, body_len, seq ^ 0xA5A5A5A5u, k1);\n    uint64_t rx0 = 0, rx1 = 0;\n    memcpy(&rx0, payload + body_len, 8);\n    memcpy(&rx1, payload + body_len + 8, 8);\n    if (((t0 ^ rx0) | (t1 ^ rx1)) != 0) return false;\n    lanb_xor_stream(payload, body_len, seq, k0);\n    *out_len = body_len;\n    return true;\n}\n\nstatic const int lanb_ima_index_table[16] = {\n    -1, -1, -1, -1, 2, 4, 6, 8,\n    -1, -1, -1, -1, 2, 4, 6, 8\n};\n\nstatic const int lanb_ima_step_table[89] = {\n    7, 8, 9, 10, 11, 12, 13, 14, 16, 17,\n    19, 21, 23, 25, 28, 31, 34, 37, 41, 45,\n    50, 55, 60, 66, 73, 80, 88, 97, 107, 118,\n    130, 143, 157, 173, 190, 209, 230, 253, 279, 307,\n    337, 371, 408, 449, 494, 544, 598, 658, 724, 796,\n    876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,\n    2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358,\n    5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,\n    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767\n};\n\nstatic int16_t lanb_ima_decode_sample(uint8_t nibble, int32_t *predictor, int *step_idx) {\n    int step = lanb_ima_step_table[*step_idx];\n    int vpdiff = step >> 3;\n    if (nibble & 4) vpdiff += step;\n    if (nibble & 2) vpdiff += (step >> 1);\n    if (nibble & 1) vpdiff += (step >> 2);\n\n    if (nibble & 8) *predictor -= vpdiff;\n    else            *predictor += vpdiff;\n    if (*predictor > 32767) *predictor = 32767;\n    if (*predictor < -32768) *predictor = -32768;\n\n    *step_idx += lanb_ima_index_table[nibble & 0x0F];\n    if (*step_idx < 0) *step_idx = 0;\n    if (*step_idx > 88) *step_idx = 88;\n    return (int16_t)(*predictor);\n}\n\nstatic int16_t lanb_mulaw_to_linear(uint8_t uval) {\n    const int bias = 0x84;\n    uval = (uint8_t)(~uval);\n    int t = (((uval & 0x0F) << 3) + bias) << ((uval & 0x70) >> 4);\n    return (int16_t)((uval & 0x80) ? (bias - t) : (t - bias));\n}\n\nstatic void lanb_rx_loop(struct lanbridge_source *ctx) {\n    uint8_t buf[2048];\n    float pcm_interleaved[4 * 1024];\n    float pcm_planar[4 * 1024];\n    uint64_t last_log_ns = 0;\n    uint64_t ok_pkts = 0;\n\n    while (ctx->active) {\n        lanb_ssize_t n = recvfrom(ctx->sock, (char *)buf, (int)sizeof(buf), 0, NULL, NULL);\n        if (n < (lanb_ssize_t)sizeof(lanb_header_t))\n            continue;\n\n        uint64_t now_ns = os_gettime_ns();\n        bool can_log = (now_ns - last_log_ns) > 2000000000ULL;\n\n        lanb_header_t hdr;\n        memcpy(&hdr, buf, sizeof(hdr));\n        if (hdr.magic != LANB_MAGIC) continue;\n\n        if (hdr.version != LANB_VERSION) {\n            if (can_log) {\n                blog(LOG_WARNING, \"[obs-lanbridge] DROP: protocol version %u (expected %u). Update Reaper plugin!\",\n                     (unsigned)hdr.version, (unsigned)LANB_VERSION);\n                last_log_ns = now_ns;\n            }\n            continue;\n        }\n        if (hdr.channels == 0 || hdr.channels > 4 || hdr.payload_bytes > LANB_MAX_PAYLOAD)\n            continue;\n\n        uint32_t expected_id = ctx->expected_stream_id;\n        if (expected_id != 0 && hdr.stream_id != expected_id) {\n            if (can_log) {\n                blog(LOG_INFO, \"[obs-lanbridge] IGNORE: stream_id #%08X != filter #%08X (\\\"%s\\\")\",\n                     (unsigned)hdr.stream_id, (unsigned)expected_id, ctx->stream_name);\n                last_log_ns = now_ns;\n            }\n            continue;\n        }\n\n        size_t payload_len = hdr.payload_bytes;\n        if ((size_t)n < sizeof(lanb_header_t) + payload_len)\n            continue;\n\n        uint8_t *payload = buf + sizeof(lanb_header_t);\n        bool pkt_encrypted = (hdr.flags & LANB_FLAG_ENCRYPTED) != 0;\n        bool local_enc = ctx->enc_enabled;\n        if (pkt_encrypted != local_enc) {\n            if (can_log) {\n                blog(LOG_WARNING, \"[obs-lanbridge] DROP: PSK mismatch (TX enc=%s, OBS enc=%s)\",\n                     pkt_encrypted ? \"ON\" : \"OFF\", local_enc ? \"ON\" : \"OFF\");\n                last_log_ns = now_ns;\n            }\n            continue;\n        }\n\n        if (pkt_encrypted) {\n            size_t plain_len = 0;\n            if (!lanb_open_packet(payload, payload_len, hdr.sequence,\n                                  ctx->key0, ctx->key1, &plain_len)) {\n                if (can_log) {\n                    blog(LOG_WARNING, \"[obs-lanbridge] DROP: PSK key does not match TX key\");\n                    last_log_ns = now_ns;\n                }\n                continue;\n            }\n            payload_len = plain_len;\n        }\n\n        uint32_t frames = hdr.num_frames;\n        if (frames == 0 || frames > 1024) continue;\n\n        /* Suppress duplicate / stale packets (e.g. multi-NIC multicast delivery),\n         * but resync cleanly when a sender restarts from sequence 0..3. */\n        if (ctx->has_last_seq) {\n            int32_t seq_diff = (int32_t)(hdr.sequence - ctx->last_seq);\n            bool tx_restart = (hdr.sequence < 4 && ctx->last_seq > 16);\n            if (seq_diff <= 0 && seq_diff > -64 && !tx_restart)\n                continue;\n        }\n\n#if defined(LANBRIDGE_HAS_OPUS)\n        if (hdr.codec == 3 && ctx->has_last_seq && hdr.sequence > ctx->last_seq + 1\n            && ctx->opus_dec && ctx->opus_rate == hdr.sample_rate && ctx->opus_ch == hdr.channels) {\n            int plc = opus_decode_float(ctx->opus_dec, NULL, 0, pcm_interleaved, (int)frames, 1);\n            if (plc > 0) {\n                for (int f = 0; f < plc; f++) {\n                    for (uint8_t ch = 0; ch < hdr.channels; ch++) {\n                        pcm_planar[ch * plc + f] = pcm_interleaved[f * hdr.channels + ch];\n                    }\n                }\n                struct obs_source_audio plc_out = {0};\n                for (uint8_t ch = 0; ch < hdr.channels; ch++)\n                    plc_out.data[ch] = (const uint8_t *)(pcm_planar + ch * plc);\n                plc_out.frames = (uint32_t)plc;\n                plc_out.samples_per_sec = hdr.sample_rate;\n                plc_out.speakers = (hdr.channels == 1) ? SPEAKERS_MONO\n                                 : (hdr.channels == 4 ? SPEAKERS_4POINT0 : SPEAKERS_STEREO);\n                plc_out.format = AUDIO_FORMAT_FLOAT_PLANAR;\n                plc_out.timestamp = os_gettime_ns();\n                obs_source_output_audio(ctx->source, &plc_out);\n            }\n        }\n#endif\n\n        if (hdr.codec == 0 || hdr.codec == 2) {\n            /* PCM 24-bit Lossless (codec 2 matches AudioCodec FLAC PCM24 fallback) */\n            size_t need = (size_t)frames * hdr.channels * 3;\n            if (payload_len < need) {\n                if (can_log) {\n                    blog(LOG_WARNING, \"[obs-lanbridge] DROP: codec=%u payload %zu < need %zu (FLAC stream? switch TX to PCM 24-bit or Opus)\",\n                         (unsigned)hdr.codec, payload_len, need);\n                    last_log_ns = now_ns;\n                }\n                continue;\n            }\n            for (uint32_t f = 0; f < frames; f++) {\n                for (uint8_t ch = 0; ch < hdr.channels; ch++) {\n                    size_t off = ((size_t)f * hdr.channels + ch) * 3;\n                    int32_t v = (int32_t)payload[off]\n                              | ((int32_t)payload[off + 1] << 8)\n                              | ((int32_t)payload[off + 2] << 16);\n                    if (v & 0x800000) v |= ~0xFFFFFF;\n                    pcm_planar[ch * frames + f] = (float)v / 8388608.0f;\n                }\n            }\n        } else if (hdr.codec == 1) {\n            /* PCM 16-bit Lossless */\n            size_t need = (size_t)frames * hdr.channels * 2;\n            if (payload_len < need) continue;\n            for (uint32_t f = 0; f < frames; f++) {\n                for (uint8_t ch = 0; ch < hdr.channels; ch++) {\n                    size_t off = ((size_t)f * hdr.channels + ch) * 2;\n                    int16_t s = (int16_t)((uint16_t)payload[off] | ((uint16_t)payload[off + 1] << 8));\n                    pcm_planar[ch * frames + f] = (float)s / 32768.0f;\n                }\n            }\n        } else if (hdr.codec == 4) {\n            /* IMA-ADPCM 4:1 (packet-independent state header + 4-bit nibbles) */\n            size_t hdr_bytes = (size_t)hdr.channels * 4;\n            if (payload_len < hdr_bytes) continue;\n            int32_t pred[4] = {0, 0, 0, 0};\n            int step_idx[4] = {0, 0, 0, 0};\n            for (uint8_t ch = 0; ch < hdr.channels; ch++) {\n                int16_t s0 = (int16_t)((uint16_t)payload[ch * 4] | ((uint16_t)payload[ch * 4 + 1] << 8));\n                pred[ch] = (int32_t)s0;\n                int si = (int)payload[ch * 4 + 2];\n                if (si < 0) si = 0;\n                if (si > 88) si = 88;\n                step_idx[ch] = si;\n                pcm_planar[ch * frames] = (float)s0 / 32768.0f;\n            }\n            size_t avail_nibbles = (payload_len - hdr_bytes) * 2;\n            uint32_t max_extra = (uint32_t)(avail_nibbles / hdr.channels);\n            if (max_extra < frames - 1) continue;\n            size_t s_idx = 0;\n            for (uint32_t f = 1; f < frames; f++) {\n                for (uint8_t ch = 0; ch < hdr.channels; ch++) {\n                    uint8_t packed = payload[hdr_bytes + (s_idx >> 1)];\n                    uint8_t nib = ((s_idx & 1) == 0) ? (packed & 0x0F) : ((packed >> 4) & 0x0F);\n                    int16_t s = lanb_ima_decode_sample(nib, &pred[ch], &step_idx[ch]);\n                    pcm_planar[ch * frames + f] = (float)s / 32768.0f;\n                    ++s_idx;\n                }\n            }\n        } else if (hdr.codec == 5) {\n            /* G.711 mu-law 8-bit */\n            size_t need = (size_t)frames * hdr.channels;\n            if (payload_len < need) continue;\n            for (uint32_t f = 0; f < frames; f++) {\n                for (uint8_t ch = 0; ch < hdr.channels; ch++) {\n                    size_t off = (size_t)f * hdr.channels + ch;\n                    pcm_planar[ch * frames + f] = (float)lanb_mulaw_to_linear(payload[off]) / 32768.0f;\n                }\n            }\n#if defined(LANBRIDGE_HAS_OPUS)\n        } else if (hdr.codec == 3) {\n            /* Opus Low-Delay */\n            if (!ctx->opus_dec || ctx->opus_rate != hdr.sample_rate || ctx->opus_ch != hdr.channels) {\n                if (ctx->opus_dec) opus_decoder_destroy(ctx->opus_dec);\n                int err = OPUS_OK;\n                ctx->opus_dec = opus_decoder_create((opus_int32)hdr.sample_rate, hdr.channels, &err);\n                ctx->opus_rate = hdr.sample_rate;\n                ctx->opus_ch = hdr.channels;\n            }\n            if (!ctx->opus_dec) continue;\n            int decoded = opus_decode_float(ctx->opus_dec, payload, (opus_int32)payload_len,\n                                            pcm_interleaved, (int)frames, 0);\n            if (decoded <= 0) continue;\n            frames = (uint32_t)decoded;\n            for (uint32_t f = 0; f < frames; f++) {\n                for (uint8_t ch = 0; ch < hdr.channels; ch++) {\n                    pcm_planar[ch * frames + f] = pcm_interleaved[f * hdr.channels + ch];\n                }\n            }\n#endif\n        } else {\n            continue;\n        }\n\n        ctx->last_seq = hdr.sequence;\n        ctx->has_last_seq = true;\n\n        struct obs_source_audio out = {0};\n        for (uint8_t ch = 0; ch < hdr.channels; ch++) {\n            out.data[ch] = (const uint8_t *)(pcm_planar + ch * frames);\n        }\n        out.frames = frames;\n        out.samples_per_sec = hdr.sample_rate;\n        out.speakers = (hdr.channels == 1) ? SPEAKERS_MONO\n                     : (hdr.channels == 4 ? SPEAKERS_4POINT0 : SPEAKERS_STEREO);\n        out.format = AUDIO_FORMAT_FLOAT_PLANAR;\n        out.timestamp = os_gettime_ns();\n\n        obs_source_output_audio(ctx->source, &out);\n        ++ok_pkts;\n        if (ok_pkts == 1) {\n            blog(LOG_INFO, \"[obs-lanbridge] RX OK: first packet! codec=%u sr=%u ch=%u frames=%u id=#%08X\",\n                 (unsigned)hdr.codec, (unsigned)hdr.sample_rate, (unsigned)hdr.channels,\n                 (unsigned)frames, (unsigned)hdr.stream_id);\n        }\n    }\n}\n\n#ifdef _WIN32\nstatic DWORD WINAPI lanbridge_rx_thread(LPVOID data) {\n    lanb_rx_loop((struct lanbridge_source *)data);\n    return 0;\n}\n#else\nstatic void *lanbridge_rx_thread(void *data) {\n    lanb_rx_loop((struct lanbridge_source *)data);\n    return NULL;\n}\n#endif\n\nstatic void lanb_stop_worker(struct lanbridge_source *ctx) {\n    ctx->active = false;\n    if (ctx->sock != LANB_INVALID_SOCK) {\n        lanb_close_sock(ctx->sock);\n        ctx->sock = LANB_INVALID_SOCK;\n    }\n    if (ctx->thread_started) {\n#ifdef _WIN32\n        WaitForSingleObject(ctx->thread, 1500);\n        CloseHandle(ctx->thread);\n        ctx->thread = NULL;\n#else\n        pthread_join(ctx->thread, NULL);\n#endif\n        ctx->thread_started = false;\n    }\n}\n\nstatic void lanb_start_worker(struct lanbridge_source *ctx) {\n    lanb_stop_worker(ctx);\n    ctx->has_last_seq = false;\n\n    ctx->sock = socket(AF_INET, SOCK_DGRAM, 0);\n    if (ctx->sock == LANB_INVALID_SOCK) {\n        blog(LOG_ERROR, \"[obs-lanbridge] Failed to create UDP socket\");\n        return;\n    }\n\n    int reuse = 1;\n    setsockopt(ctx->sock, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof(reuse));\n\n    int rcvbuf = 262144;\n    setsockopt(ctx->sock, SOL_SOCKET, SO_RCVBUF, (const char *)&rcvbuf, sizeof(rcvbuf));\n\n#ifdef _WIN32\n    DWORD timeout_ms = 200;\n    setsockopt(ctx->sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout_ms, sizeof(timeout_ms));\n#else\n    struct timeval tv;\n    tv.tv_sec = 0;\n    tv.tv_usec = 200000;\n    setsockopt(ctx->sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));\n#endif\n\n    struct sockaddr_in addr;\n    memset(&addr, 0, sizeof(addr));\n    addr.sin_family = AF_INET;\n    addr.sin_addr.s_addr = htonl(INADDR_ANY);\n    addr.sin_port = htons(ctx->port);\n    if (bind(ctx->sock, (struct sockaddr *)&addr, (lanb_socklen_t)sizeof(addr)) != 0) {\n        blog(LOG_ERROR, \"[obs-lanbridge] Failed to bind UDP port %u\", (unsigned)ctx->port);\n        lanb_close_sock(ctx->sock);\n        ctx->sock = LANB_INVALID_SOCK;\n        return;\n    }\n\n    if (lanb_is_multicast_ip(ctx->multicast_ip)) {\n        struct in_addr maddr;\n        if (inet_pton(AF_INET, ctx->multicast_ip, &maddr) == 1) {\n            int joined = 0;\n            struct ip_mreq mreq;\n            memset(&mreq, 0, sizeof(mreq));\n            mreq.imr_multiaddr = maddr;\n            mreq.imr_interface.s_addr = htonl(INADDR_ANY);\n            if (setsockopt(ctx->sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&mreq, sizeof(mreq)) == 0) {\n                ++joined;\n            }\n\n#ifdef _WIN32\n            ULONG buf_len = 16384;\n            PIP_ADAPTER_ADDRESSES addrs = (PIP_ADAPTER_ADDRESSES)malloc(buf_len);\n            if (addrs) {\n                ULONG ret = GetAdaptersAddresses(\n                    AF_INET,\n                    GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,\n                    NULL, addrs, &buf_len);\n                if (ret == ERROR_BUFFER_OVERFLOW) {\n                    free(addrs);\n                    addrs = (PIP_ADAPTER_ADDRESSES)malloc(buf_len);\n                    if (addrs) {\n                        ret = GetAdaptersAddresses(\n                            AF_INET,\n                            GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,\n                            NULL, addrs, &buf_len);\n                    }\n                }\n                if (ret == NO_ERROR && addrs) {\n                    for (PIP_ADAPTER_ADDRESSES aa = addrs; aa != NULL; aa = aa->Next) {\n                        if (aa->OperStatus != IfOperStatusUp) continue;\n                        for (PIP_ADAPTER_UNICAST_ADDRESS ua = aa->FirstUnicastAddress; ua != NULL; ua = ua->Next) {\n                            if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) continue;\n                            struct sockaddr_in *sin = (struct sockaddr_in *)ua->Address.lpSockaddr;\n                            uint32_t hip = ntohl(sin->sin_addr.s_addr);\n                            unsigned o0 = (hip >> 24) & 0xFFu;\n                            unsigned o1 = (hip >> 16) & 0xFFu;\n                            if (o0 == 0 || o0 == 127 || o0 >= 224) continue;\n                            if (o0 == 169 && o1 == 254) continue; /* skip APIPA/link-local */\n                            memset(&mreq, 0, sizeof(mreq));\n                            mreq.imr_multiaddr = maddr;\n                            mreq.imr_interface = sin->sin_addr;\n                            if (setsockopt(ctx->sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&mreq, sizeof(mreq)) == 0) {\n                                ++joined;\n                            }\n                        }\n                    }\n                }\n                free(addrs);\n            }\n#else\n            struct ifaddrs *ifap = NULL;\n            if (getifaddrs(&ifap) == 0 && ifap) {\n                for (struct ifaddrs *ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {\n                    if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;\n                    struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;\n                    uint32_t hip = ntohl(sin->sin_addr.s_addr);\n                    unsigned o0 = (hip >> 24) & 0xFFu;\n                    unsigned o1 = (hip >> 16) & 0xFFu;\n                    if (o0 == 0 || o0 == 127 || o0 >= 224) continue;\n                    if (o0 == 169 && o1 == 254) continue; /* skip link-local */\n                    memset(&mreq, 0, sizeof(mreq));\n                    mreq.imr_multiaddr = maddr;\n                    mreq.imr_interface = sin->sin_addr;\n                    if (setsockopt(ctx->sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&mreq, sizeof(mreq)) == 0) {\n                        ++joined;\n                    }\n                }\n                freeifaddrs(ifap);\n            }\n#endif\n\n            if (joined == 0) {\n                blog(LOG_WARNING, \"[obs-lanbridge] IP_ADD_MEMBERSHIP failed for %s\", ctx->multicast_ip);\n            } else {\n                blog(LOG_INFO, \"[obs-lanbridge] Joined multicast %s (%d join(s))\", ctx->multicast_ip, joined);\n            }\n        }\n    }\n\n    ctx->active = true;\n#ifdef _WIN32\n    ctx->thread = CreateThread(NULL, 0, lanbridge_rx_thread, ctx, 0, NULL);\n    ctx->thread_started = (ctx->thread != NULL);\n#else\n    ctx->thread_started = (pthread_create(&ctx->thread, NULL, lanbridge_rx_thread, ctx) == 0);\n#endif\n    blog(LOG_INFO, \"[obs-lanbridge] Listening on %s:%u (stream=\\\"%s\\\" id=#%08X enc=%s)\",\n         ctx->multicast_ip, (unsigned)ctx->port,\n         ctx->stream_name[0] ? ctx->stream_name : \"*\",\n         (unsigned)ctx->expected_stream_id,\n         ctx->enc_enabled ? \"ON\" : \"OFF\");\n}\n\nstatic const char *lanb_get_name(void *unused) {\n    UNUSED_PARAMETER(unused);\n    return \"LanBridge Audio Input\";\n}\n\nstatic obs_properties_t *lanb_properties(void *unused) {\n    UNUSED_PARAMETER(unused);\n    obs_properties_t *props = obs_properties_create();\n    obs_properties_add_text(props, \"host\", \"Multicast / Sender IP\", OBS_TEXT_DEFAULT);\n    obs_properties_add_int(props, \"port\", \"UDP Port\", 1024, 65535, 1);\n    obs_properties_add_text(props, \"stream_name\", \"Stream Name Filter (empty or * = any)\", OBS_TEXT_DEFAULT);\n    obs_properties_add_text(props, \"psk\", \"Encryption Key / PSK (optional, any length)\", OBS_TEXT_PASSWORD);\n    return props;\n}\n\nstatic void lanb_defaults(obs_data_t *settings) {\n    obs_data_set_default_string(settings, \"host\", \"239.255.10.10\");\n    obs_data_set_default_int(settings, \"port\", 49160);\n    obs_data_set_default_string(settings, \"stream_name\", \"\");\n    obs_data_set_default_string(settings, \"psk\", \"\");\n}\n\nstatic void lanb_apply_filter_and_key(struct lanbridge_source *ctx, obs_data_t *settings) {\n    lanb_copy_trimmed(ctx->stream_name, sizeof(ctx->stream_name),\n                      obs_data_get_string(settings, \"stream_name\"));\n    ctx->expected_stream_id = lanb_hash_stream_name(ctx->stream_name);\n\n    lanb_copy_trimmed(ctx->psk, sizeof(ctx->psk), obs_data_get_string(settings, \"psk\"));\n    uint64_t k0 = 0, k1 = 0;\n    bool enc = false;\n    lanb_derive_keys(ctx->psk, &k0, &k1, &enc);\n    ctx->key0 = k0;\n    ctx->key1 = k1;\n    ctx->enc_enabled = enc;\n}\n\nstatic void lanb_update(void *data, obs_data_t *settings) {\n    struct lanbridge_source *ctx = data;\n    char new_host[64];\n    lanb_copy_trimmed(new_host, sizeof(new_host), obs_data_get_string(settings, \"host\"));\n    if (new_host[0] == '\\0') strcpy(new_host, \"239.255.10.10\");\n    uint16_t new_port = (uint16_t)obs_data_get_int(settings, \"port\");\n    if (new_port < 1024) new_port = 49160;\n\n    bool net_changed = (strcmp(new_host, ctx->multicast_ip) != 0) || (new_port != ctx->port);\n    lanb_apply_filter_and_key(ctx, settings);\n\n    if (net_changed) {\n        strcpy(ctx->multicast_ip, new_host);\n        ctx->port = new_port;\n        lanb_start_worker(ctx);\n    } else {\n        blog(LOG_INFO, \"[obs-lanbridge] Updated filter=\\\"%s\\\" (#%08X) enc=%s\",\n             ctx->stream_name[0] ? ctx->stream_name : \"*\",\n             (unsigned)ctx->expected_stream_id,\n             ctx->enc_enabled ? \"ON\" : \"OFF\");\n    }\n}\n\nstatic void *lanb_create(obs_data_t *settings, obs_source_t *source) {\n    struct lanbridge_source *ctx = bzalloc(sizeof(*ctx));\n    ctx->source = source;\n    ctx->sock = LANB_INVALID_SOCK;\n#ifdef _WIN32\n    WSADATA wsa;\n    ctx->wsa_started = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);\n#endif\n    lanb_copy_trimmed(ctx->multicast_ip, sizeof(ctx->multicast_ip),\n                      obs_data_get_string(settings, \"host\"));\n    if (ctx->multicast_ip[0] == '\\0') strcpy(ctx->multicast_ip, \"239.255.10.10\");\n    long long p = obs_data_get_int(settings, \"port\");\n    ctx->port = (uint16_t)((p >= 1024 && p <= 65535) ? p : 49160);\n\n    lanb_apply_filter_and_key(ctx, settings);\n    lanb_start_worker(ctx);\n    return ctx;\n}\n\nstatic void lanb_destroy(void *data) {\n    struct lanbridge_source *ctx = data;\n    lanb_stop_worker(ctx);\n#if defined(LANBRIDGE_HAS_OPUS)\n    if (ctx->opus_dec) opus_decoder_destroy(ctx->opus_dec);\n#endif\n#ifdef _WIN32\n    if (ctx->wsa_started) WSACleanup();\n#endif\n    bfree(ctx);\n}\n\nstatic struct obs_source_info lanbridge_source_info = {\n    .id = \"lanbridge_audio_input\",\n    .type = OBS_SOURCE_TYPE_INPUT,\n    .output_flags = OBS_SOURCE_AUDIO,\n    .get_name = lanb_get_name,\n    .create = lanb_create,\n    .destroy = lanb_destroy,\n    .update = lanb_update,\n    .get_properties = lanb_properties,\n    .get_defaults = lanb_defaults,\n};\n\nbool obs_module_load(void) {\n    obs_register_source(&lanbridge_source_info);\n    return true;\n}\n";
   const obsCmakeLists = "cmake_minimum_required(VERSION 3.22)\nproject(obs-lanbridge VERSION 1.2.0 LANGUAGES C)\n\nset(CMAKE_C_STANDARD 11)\nset(CMAKE_POSITION_INDEPENDENT_CODE ON)\nset(CMAKE_OSX_ARCHITECTURES \"arm64;x86_64\" CACHE STRING \"macOS universal binary\")\n\noption(ENABLE_OPUS \"Enable Opus low-delay decoding and PLC\" ON)\nset(LIBOBS_INCLUDE_DIR \"\" CACHE PATH \"Path to obs-studio libobs headers directory\")\nset(LIBOBS_LIBRARY \"\" CACHE FILEPATH \"Path to obs.lib / libobs import library (Windows)\")\n\ninclude(FetchContent)\n\nif(ENABLE_OPUS)\n    set(OPUS_BUILD_TESTING OFF CACHE BOOL \"\" FORCE)\n    set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL \"\" FORCE)\n    FetchContent_Declare(\n        opus\n        GIT_REPOSITORY https://github.com/xiph/opus.git\n        GIT_TAG v1.5.2\n        GIT_SHALLOW TRUE\n    )\n    FetchContent_MakeAvailable(opus)\nendif()\n\nadd_library(obs-lanbridge MODULE\n    src/obs-lanbridge.c\n)\n\nset_target_properties(obs-lanbridge PROPERTIES\n    PREFIX \"\"\n    OUTPUT_NAME \"obs-lanbridge\"\n)\n\nif(ENABLE_OPUS)\n    target_compile_definitions(obs-lanbridge PRIVATE LANBRIDGE_HAS_OPUS=1)\n    target_link_libraries(obs-lanbridge PRIVATE opus)\nendif()\n\nif(WIN32)\n    target_compile_definitions(obs-lanbridge PRIVATE\n        _CRT_SECURE_NO_WARNINGS\n        _WINSOCK_DEPRECATED_NO_WARNINGS\n    )\n    if(LIBOBS_INCLUDE_DIR AND LIBOBS_LIBRARY)\n        target_include_directories(obs-lanbridge PRIVATE \"${LIBOBS_INCLUDE_DIR}\")\n        target_link_libraries(obs-lanbridge PRIVATE \"${LIBOBS_LIBRARY}\" ws2_32 iphlpapi)\n    else()\n        find_package(libobs REQUIRED)\n        target_link_libraries(obs-lanbridge PRIVATE OBS::libobs ws2_32 iphlpapi)\n    endif()\nelseif(APPLE)\n    if(LIBOBS_INCLUDE_DIR)\n        target_include_directories(obs-lanbridge PRIVATE \"${LIBOBS_INCLUDE_DIR}\")\n    else()\n        find_package(libobs REQUIRED)\n        target_link_libraries(obs-lanbridge PRIVATE OBS::libobs)\n    endif()\n    set_target_properties(obs-lanbridge PROPERTIES\n        BUNDLE TRUE\n        BUNDLE_EXTENSION \"plugin\"\n    )\n    target_link_options(obs-lanbridge PRIVATE -Wl,-undefined,dynamic_lookup)\nelse()\n    find_package(PkgConfig QUIET)\n    if(PKG_CONFIG_FOUND)\n        pkg_check_modules(LIBOBS QUIET libobs)\n    endif()\n    if(LIBOBS_INCLUDE_DIR)\n        target_include_directories(obs-lanbridge PRIVATE \"${LIBOBS_INCLUDE_DIR}\")\n        if(LIBOBS_LIBRARY)\n            target_link_libraries(obs-lanbridge PRIVATE \"${LIBOBS_LIBRARY}\")\n        endif()\n    elseif(LIBOBS_FOUND)\n        target_include_directories(obs-lanbridge PRIVATE ${LIBOBS_INCLUDE_DIRS})\n        target_link_libraries(obs-lanbridge PRIVATE ${LIBOBS_LIBRARIES})\n    else()\n        find_package(libobs REQUIRED)\n        target_link_libraries(obs-lanbridge PRIVATE OBS::libobs)\n    endif()\n    target_link_libraries(obs-lanbridge PRIVATE pthread)\nendif()\n";
   const obsLocaleIni = "LanBridgeInput=\"LanBridge Audio Input\"\n";
   const obsInstallPs1 = "$ErrorActionPreference = \"Stop\"\n\n$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path\n$destRoot = Join-Path $env:ProgramData \"obs-studio\\plugins\\obs-lanbridge\"\n$destBin = Join-Path $destRoot \"bin\\64bit\"\n$destData = Join-Path $destRoot \"data\\locale\"\n\n$srcDll = Join-Path $scriptDir \"obs-lanbridge\\bin\\64bit\\obs-lanbridge.dll\"\nif (-not (Test-Path $srcDll)) {\n    $srcDll = Join-Path $scriptDir \"obs-lanbridge.dll\"\n}\nif (-not (Test-Path $srcDll)) {\n    throw \"obs-lanbridge.dll not found next to install-windows.ps1\"\n}\n\nNew-Item -ItemType Directory -Force -Path $destBin | Out-Null\nNew-Item -ItemType Directory -Force -Path $destData | Out-Null\nCopy-Item -Force $srcDll (Join-Path $destBin \"obs-lanbridge.dll\")\n\n$srcLocale = Join-Path $scriptDir \"obs-lanbridge\\data\\locale\\en-US.ini\"\nif (Test-Path $srcLocale) {\n    Copy-Item -Force $srcLocale (Join-Path $destData \"en-US.ini\")\n}\n\nWrite-Host \"Installed obs-lanbridge to: $destRoot\" -ForegroundColor Green\nWrite-Host \"Restart OBS Studio and add source: LanBridge Audio Input\" -ForegroundColor Cyan\n";
@@ -3298,6 +4045,20 @@ git push origin v${config.version}
       category: 'dsp',
       summary: 'Темна студійна графіка вікна VST3/AU/CLAP зі статистикою втрат',
       content: editorCpp,
+    },
+    {
+      path: 'Source/Audio/SystemAudioCapture.h',
+      language: 'cpp',
+      category: 'dsp',
+      summary: 'Заголовок системного захоплення звуку ПК (Windows WASAPI Loopback)',
+      content: systemAudioCaptureHeader,
+    },
+    {
+      path: 'Source/Audio/SystemAudioCapture.cpp',
+      language: 'cpp',
+      category: 'dsp',
+      summary: 'Нативне захоплення звуку Windows (браузер, плеєр, ігри) для Standalone TX',
+      content: systemAudioCaptureCpp,
     },
     {
       path: '.github/workflows/build-obs.yml',

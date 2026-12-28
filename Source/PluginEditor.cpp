@@ -52,8 +52,8 @@ LanBridgeAudioProcessorEditor::LanBridgeAudioProcessorEditor(LanBridgeAudioProce
     // Scenario preset buttons
     const char* presetLabels[4] = {
         "Кабель 1 Gbps (PCM24)",
-        "Wi-Fi без втрат (FLAC)",
-        "Opus 256 кбіт/с (Wi-Fi)",
+        "Wi-Fi Економ (ADPCM)",
+        "Wi-Fi 48к (Opus 128)",
         "4 канали (PCM16)"
     };
     for (size_t i = 0; i < presetButtons_.size(); ++i) {
@@ -130,8 +130,10 @@ LanBridgeAudioProcessorEditor::LanBridgeAudioProcessorEditor(LanBridgeAudioProce
     codecBox_.addItemList({
         tr("PCM 24-біт"),
         tr("PCM 16-біт"),
-        tr("FLAC (без втрат)"),
-        tr("Opus Low-Delay")
+        tr("FLAC (-> PCM24)"),
+        tr("Opus Low-Delay"),
+        tr("ADPCM 4:1 (Wi-Fi)"),
+        tr("µ-law 8-біт (швидк.)")
     }, 1);
     codecBox_.onChange = [this] {
         if (uiReady_ && processor_.isStreamRunning()) processor_.startStream();
@@ -144,7 +146,8 @@ LanBridgeAudioProcessorEditor::LanBridgeAudioProcessorEditor(LanBridgeAudioProce
         tr("64 семпл."),
         tr("128 семпл."),
         tr("256 семпл."),
-        tr("512 семпл.")
+        tr("512 семпл."),
+        tr("1024 семпл.")
     }, 1);
     bufferBox_.onChange = [this] {
         if (uiReady_ && processor_.isStreamRunning()) processor_.startStream();
@@ -158,7 +161,9 @@ LanBridgeAudioProcessorEditor::LanBridgeAudioProcessorEditor(LanBridgeAudioProce
         tr("2 пак."),
         tr("3 пак."),
         tr("4 пак."),
-        tr("6 пак.")
+        tr("6 пак."),
+        tr("8 пак."),
+        tr("12 пак.")
     }, 1);
     jitterBox_.onChange = [this] {
         if (uiReady_ && processor_.isStreamRunning()) processor_.startStream();
@@ -212,11 +217,27 @@ LanBridgeAudioProcessorEditor::LanBridgeAudioProcessorEditor(LanBridgeAudioProce
     dscpButton_.onClick = [this] { if (uiReady_ && processor_.isStreamRunning()) processor_.startStream(); };
     discoveryButton_.onClick = [this] { if (uiReady_ && processor_.isStreamRunning()) processor_.startStream(); };
 
+    systemAudioButton_.setButtonText(tr("Звук ПК (Loopback)"));
+    styleToggle(systemAudioButton_);
+    const bool canCapturePc = processor_.isStandaloneApp() && processor_.isSystemAudioSupported();
+    systemAudioButton_.setEnabled(canCapturePc);
+    systemAudioButton_.setTooltip(
+        canCapturePc
+            ? tr("Захоплювати весь звук ПК (браузер, плеєр, ігри) без віртуального кабелю — у режимі TX")
+            : (processor_.isStandaloneApp()
+                ? tr("На цій ОС системне захоплення недоступне (використовуйте Windows або BlackHole)")
+                : tr("Доступно в окремій десктопній програмі LanBridge Standalone"))
+    );
+    systemAudioButton_.onClick = [this] {
+        if (uiReady_ && processor_.isStreamRunning()) processor_.startStream();
+    };
+
     addAndMakeVisible(muteButton_);
     addAndMakeVisible(fecButton_);
     addAndMakeVisible(asrcButton_);
     addAndMakeVisible(dscpButton_);
     addAndMakeVisible(discoveryButton_);
+    addAndMakeVisible(systemAudioButton_);
 
     // Wire APVTS attachments so EVERY control drives real DSP parameters
     codecAttach_      = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "codec", codecBox_);
@@ -232,6 +253,7 @@ LanBridgeAudioProcessorEditor::LanBridgeAudioProcessorEditor(LanBridgeAudioProce
     asrcAttach_       = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "asrc", asrcButton_);
     dscpAttach_       = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "dscp", dscpButton_);
     discoveryAttach_  = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "discovery", discoveryButton_);
+    systemAudioAttach_ = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "systemAudio", systemAudioButton_);
 
     uiReady_ = true;
     startTimerHz(30);
@@ -308,10 +330,11 @@ void LanBridgeAudioProcessorEditor::setTransportMode(int transportIdx) {
 void LanBridgeAudioProcessorEditor::handlePresetClick(int presetIndex) {
     const juce::String curHost = hostEditor_.getText().trim();
     const bool isCurMulti = curHost.startsWith("239.") || curHost.startsWith("224.");
-    if (presetIndex == 2 && isCurMulti) {
+    const bool wantsUnicast = (presetIndex == 1 || presetIndex == 2);
+    if (wantsUnicast && isCurMulti) {
         hostEditor_.setText("192.168.1.50", juce::dontSendNotification);
         hostEditor_.repaint();
-    } else if (presetIndex != 2 && !isCurMulti) {
+    } else if (!wantsUnicast && !isCurMulti) {
         hostEditor_.setText("239.255.10.10", juce::dontSendNotification);
         hostEditor_.repaint();
     }
@@ -330,8 +353,8 @@ void LanBridgeAudioProcessorEditor::handlePresetClick(int presetIndex) {
 
     const char* names[4] = {
         "Пресет: Кабель 1 Gbps",
-        "Пресет: Wi-Fi без втрат (FLAC)",
-        "Пресет: Opus 256 кбіт/с",
+        "Пресет: Wi-Fi Економ (ADPCM + Unicast)",
+        "Пресет: Opus 128 кбіт/с (Unicast)",
         "Пресет: 4 канали (PCM16)"
     };
     feedbackText_ = tr(names[juce::jlimit(0, 3, presetIndex)]);
@@ -422,8 +445,8 @@ void LanBridgeAudioProcessorEditor::timerCallback() {
     const int chIdx = static_cast<int>(processor_.apvts.getRawParameterValue("channels")->load());
     const bool presetActive[4] = {
         codecIdx == 0 && bufIdx == 1 && chIdx == 1,
-        codecIdx == 2 && bufIdx == 2 && chIdx == 1,
-        codecIdx == 3 && bufIdx == 2 && chIdx == 1,
+        codecIdx == 4 && bufIdx == 4 && chIdx == 1,
+        codecIdx == 3 && bufIdx == 3 && chIdx == 1,
         codecIdx == 1 && bufIdx == 2 && chIdx == 2
     };
     for (size_t i = 0; i < presetButtons_.size(); ++i) {
@@ -490,8 +513,11 @@ void LanBridgeAudioProcessorEditor::paint(juce::Graphics& g) {
     g.setColour(running ? (isTx ? kAccent : kGreen) : kRed);
     g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
     const juce::String encBadge = processor_.transport.isEncryptionEnabled() ? tr(" ШИФР.") : tr(" ВІДКР.");
+    const juce::String modePrefix = isTx
+        ? (processor_.isSystemAudioActive() ? tr("TX ПК [") : "TX [")
+        : "RX [";
     const juce::String statusText = running
-        ? (isTx ? "TX [" : "RX [") + idBadge + encBadge + (isTx ? "] -> " : "] <- ")
+        ? modePrefix + idBadge + encBadge + (isTx ? "] -> " : "] <- ")
             + processor_.transport.getActiveHost() + ":" + juce::String(processor_.transport.getActivePort())
         : tr("ЗУПИНЕНО");
     g.drawText(statusText, 20, 33, 486, 16, juce::Justification::left);
@@ -510,7 +536,7 @@ void LanBridgeAudioProcessorEditor::paint(juce::Graphics& g) {
     g.drawText(tr("IP цього ПК: ") + localIpText_, 300, 138, 524, 20, juce::Justification::right);
 
     g.setColour(kTextDim);
-    g.drawText(tr("Режим мережевого транспорту (для Wi-Fi краще Unicast)"), 374, 166, 450, 16, juce::Justification::right);
+    g.drawText(tr("Для Wi-Fi краще Unicast"), 580, 166, 244, 16, juce::Justification::right);
     g.drawText(tr("IP / Multicast адреса"), 36, 192, 196, 14, juce::Justification::left);
     g.drawText(tr("UDP Порт"), 240, 192, 76, 14, juce::Justification::left);
     g.drawText(tr("Імʼя / фільтр (* = будь-який)"), 324, 192, 206, 14, juce::Justification::left);
@@ -655,8 +681,21 @@ void LanBridgeAudioProcessorEditor::paint(juce::Graphics& g) {
             + tr(" Б перевищує 1472 Б. Зменште буфер або оберіть FLAC / PCM16."));
     }
 
-    if (m.opusRateWarning) {
-        drawDiag(611, kAccent, tr("УВАГА Opus: поточна частота хоста не 48 кГц — перемкніть на 48 кГц або оберіть PCM."));
+    const int codecIdxDiag = static_cast<int>(processor_.apvts.getRawParameterValue("codec")->load());
+    const uint64_t droppedDiag = processor_.transport.getDroppedPackets();
+    const juce::String sysErr = processor_.getSystemAudioError();
+    if (processor_.getSelectedTransportMode() == 0 && droppedDiag > 20) {
+        drawDiag(611, kRed, tr("ВТРАТИ НА MULTICAST: Wi-Fi ріже multicast! Перемкніть TX і RX на Unicast (IP приймача)."));
+    } else if (isTx && processor_.isSystemAudioActive() && sysErr.isNotEmpty()) {
+        drawDiag(611, kRed, tr("Звук ПК (Loopback): ") + sysErr);
+    } else if (isTx && processor_.isSystemAudioActive()) {
+        drawDiag(611, kGreen, tr("Захоплення звуку ПК (WASAPI Loopback): ")
+            + juce::String(processor_.getCurrentSampleRate() / 1000.0, 1) + tr(" кГц · ")
+            + juce::String(processor_.getHostChannels()) + tr(" кан. — весь звук Windows йде в ефір."));
+    } else if (m.opusRateWarning) {
+        drawDiag(611, kAccent, tr("УВАГА Opus: частота не 48 кГц — оберіть ADPCM 4:1 або µ-law для Wi-Fi на 44.1 кГц."));
+    } else if (codecIdxDiag == 2) {
+        drawDiag(611, kAccent, tr("FLAC зараз передається як PCM24 (~2.1 Мбіт/с). Для Wi-Fi оберіть ADPCM 4:1 або µ-law."));
     } else if (m.requestedChannels > m.activeChannels) {
         drawDiag(611, kAccent, tr("Канали: обрано ") + juce::String(m.requestedChannels)
             + tr(" кан., але хост надає ") + juce::String(m.activeChannels) + tr(" кан. (працює без помилок у ")
@@ -712,6 +751,7 @@ void LanBridgeAudioProcessorEditor::resized() {
     transportButtons_[0].setBounds(36, 162, 102, 24);
     transportButtons_[1].setBounds(144, 162, 102, 24);
     transportButtons_[2].setBounds(252, 162, 114, 24);
+    systemAudioButton_.setBounds(382, 162, 190, 24);
 
     hostEditor_.setBounds(36, 207, 196, 26);
     portEditor_.setBounds(240, 207, 76, 26);

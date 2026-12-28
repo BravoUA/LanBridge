@@ -201,6 +201,48 @@ static bool lanb_open_packet(uint8_t *payload, size_t sealed_len, uint32_t seq,
     return true;
 }
 
+static const int lanb_ima_index_table[16] = {
+    -1, -1, -1, -1, 2, 4, 6, 8,
+    -1, -1, -1, -1, 2, 4, 6, 8
+};
+
+static const int lanb_ima_step_table[89] = {
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17,
+    19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+    50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+    130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+    337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+    876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+    2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358,
+    5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+};
+
+static int16_t lanb_ima_decode_sample(uint8_t nibble, int32_t *predictor, int *step_idx) {
+    int step = lanb_ima_step_table[*step_idx];
+    int vpdiff = step >> 3;
+    if (nibble & 4) vpdiff += step;
+    if (nibble & 2) vpdiff += (step >> 1);
+    if (nibble & 1) vpdiff += (step >> 2);
+
+    if (nibble & 8) *predictor -= vpdiff;
+    else            *predictor += vpdiff;
+    if (*predictor > 32767) *predictor = 32767;
+    if (*predictor < -32768) *predictor = -32768;
+
+    *step_idx += lanb_ima_index_table[nibble & 0x0F];
+    if (*step_idx < 0) *step_idx = 0;
+    if (*step_idx > 88) *step_idx = 88;
+    return (int16_t)(*predictor);
+}
+
+static int16_t lanb_mulaw_to_linear(uint8_t uval) {
+    const int bias = 0x84;
+    uval = (uint8_t)(~uval);
+    int t = (((uval & 0x0F) << 3) + bias) << ((uval & 0x70) >> 4);
+    return (int16_t)((uval & 0x80) ? (bias - t) : (t - bias));
+}
+
 static void lanb_rx_loop(struct lanbridge_source *ctx) {
     uint8_t buf[2048];
     float pcm_interleaved[4 * 1024];
@@ -336,6 +378,44 @@ static void lanb_rx_loop(struct lanbridge_source *ctx) {
                     size_t off = ((size_t)f * hdr.channels + ch) * 2;
                     int16_t s = (int16_t)((uint16_t)payload[off] | ((uint16_t)payload[off + 1] << 8));
                     pcm_planar[ch * frames + f] = (float)s / 32768.0f;
+                }
+            }
+        } else if (hdr.codec == 4) {
+            /* IMA-ADPCM 4:1 (packet-independent state header + 4-bit nibbles) */
+            size_t hdr_bytes = (size_t)hdr.channels * 4;
+            if (payload_len < hdr_bytes) continue;
+            int32_t pred[4] = {0, 0, 0, 0};
+            int step_idx[4] = {0, 0, 0, 0};
+            for (uint8_t ch = 0; ch < hdr.channels; ch++) {
+                int16_t s0 = (int16_t)((uint16_t)payload[ch * 4] | ((uint16_t)payload[ch * 4 + 1] << 8));
+                pred[ch] = (int32_t)s0;
+                int si = (int)payload[ch * 4 + 2];
+                if (si < 0) si = 0;
+                if (si > 88) si = 88;
+                step_idx[ch] = si;
+                pcm_planar[ch * frames] = (float)s0 / 32768.0f;
+            }
+            size_t avail_nibbles = (payload_len - hdr_bytes) * 2;
+            uint32_t max_extra = (uint32_t)(avail_nibbles / hdr.channels);
+            if (max_extra < frames - 1) continue;
+            size_t s_idx = 0;
+            for (uint32_t f = 1; f < frames; f++) {
+                for (uint8_t ch = 0; ch < hdr.channels; ch++) {
+                    uint8_t packed = payload[hdr_bytes + (s_idx >> 1)];
+                    uint8_t nib = ((s_idx & 1) == 0) ? (packed & 0x0F) : ((packed >> 4) & 0x0F);
+                    int16_t s = lanb_ima_decode_sample(nib, &pred[ch], &step_idx[ch]);
+                    pcm_planar[ch * frames + f] = (float)s / 32768.0f;
+                    ++s_idx;
+                }
+            }
+        } else if (hdr.codec == 5) {
+            /* G.711 mu-law 8-bit */
+            size_t need = (size_t)frames * hdr.channels;
+            if (payload_len < need) continue;
+            for (uint32_t f = 0; f < frames; f++) {
+                for (uint8_t ch = 0; ch < hdr.channels; ch++) {
+                    size_t off = (size_t)f * hdr.channels + ch;
+                    pcm_planar[ch * frames + f] = (float)lanb_mulaw_to_linear(payload[off]) / 32768.0f;
                 }
             }
 #if defined(LANBRIDGE_HAS_OPUS)

@@ -60,6 +60,7 @@ private:
     juce::ToggleButton asrcButton_;
     juce::ToggleButton dscpButton_;
     juce::ToggleButton discoveryButton_;
+    juce::ToggleButton systemAudioButton_;
 
     // APVTS attachments (declared AFTER controls so they destruct first)
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> codecAttach_;
@@ -75,6 +76,7 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> asrcAttach_;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> dscpAttach_;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> discoveryAttach_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> systemAudioAttach_;
 
     // Meter & telemetry state
     float displayPeakL_ = 0.0f;
