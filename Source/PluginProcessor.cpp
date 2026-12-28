@@ -134,30 +134,52 @@ LanBridgeMetrics LanBridgeAudioProcessor::getStreamMetrics() const {
 
     m.packetsPerSec = static_cast<float>(sr / static_cast<double>(buf));
 
+    const bool opusSupportedRate = (std::abs(sr - 8000.0) < 50.0)
+                                || (std::abs(sr - 12000.0) < 50.0)
+                                || (std::abs(sr - 16000.0) < 50.0)
+                                || (std::abs(sr - 24000.0) < 50.0)
+                                || (std::abs(sr - 48000.0) < 50.0);
+    const bool opusWillFallback = (codecIdx == 3) && (!opusSupportedRate || m.activeChannels > 2);
+    const int effectiveCodecIdx = opusWillFallback ? 0 : codecIdx;
+
+    const bool enc = transport.isEncryptionEnabled() || getPskKey().isNotEmpty();
+    const int headerBytes = (transportIdx == 2 ? 56 : 52) + (enc ? 16 : 0);
+    const int maxPlain = enc ? 1420 : 1436;
+
+    int effFrames = buf;
+    if (effectiveCodecIdx == 0 || effectiveCodecIdx == 2) {
+        effFrames = juce::jlimit(32, buf, maxPlain / juce::jmax(1, m.activeChannels * 3));
+    } else if (effectiveCodecIdx == 1) {
+        effFrames = juce::jlimit(32, buf, maxPlain / juce::jmax(1, m.activeChannels * 2));
+    } else if (effectiveCodecIdx == 4) {
+        const int hdr = m.activeChannels * 4;
+        const int avail = juce::jmax(0, maxPlain - hdr);
+        effFrames = juce::jlimit(32, buf, (avail * 2) / juce::jmax(1, m.activeChannels) + 1);
+    } else if (effectiveCodecIdx == 5) {
+        effFrames = juce::jlimit(32, buf, maxPlain / juce::jmax(1, m.activeChannels));
+    }
+    m.packetsPerSec = static_cast<float>(sr / static_cast<double>(effFrames));
+
     int payloadBytes = 0;
-    if (codecIdx == 0 || codecIdx == 2) {
-        // Both PCM24 and FLAC currently emit honest lossless 24-bit PCM on the wire
-        payloadBytes = buf * m.activeChannels * 3;
-    } else if (codecIdx == 1) {
-        payloadBytes = buf * m.activeChannels * 2;
-    } else if (codecIdx == 4) {
-        // IMA-ADPCM 4:1: 4 bytes/ch header + 1 nibble per remaining sample
-        payloadBytes = m.activeChannels * 4 + (((buf - 1) * m.activeChannels + 1) >> 1);
-    } else if (codecIdx == 5) {
-        // G.711 mu-law: 1 byte/sample
-        payloadBytes = buf * m.activeChannels;
+    if (effectiveCodecIdx == 0 || effectiveCodecIdx == 2) {
+        // Both PCM24 and FLAC (and Opus fallback) emit lossless 24-bit PCM on the wire
+        payloadBytes = effFrames * m.activeChannels * 3;
+    } else if (effectiveCodecIdx == 1) {
+        payloadBytes = effFrames * m.activeChannels * 2;
+    } else if (effectiveCodecIdx == 4) {
+        payloadBytes = m.activeChannels * 4 + (((effFrames - 1) * m.activeChannels + 1) >> 1);
+    } else if (effectiveCodecIdx == 5) {
+        payloadBytes = effFrames * m.activeChannels;
     } else {
         const double opusBps = static_cast<double>(opusKbps) * 1000.0 * (std::max)(1.0, static_cast<double>(m.activeChannels) / 2.0);
         payloadBytes = static_cast<int>(std::ceil(opusBps / 8.0 / m.packetsPerSec));
     }
 
-    const double fecKbps = (fec && codecIdx == 3) ? (static_cast<double>(opusKbps) * 0.12) : 0.0;
-    const bool enc = transport.isEncryptionEnabled() || getPskKey().isNotEmpty();
-    const int headerBytes = (transportIdx == 2 ? 56 : 52) + (enc ? 16 : 0);
+    const double fecKbps = (fec && effectiveCodecIdx == 3) ? (static_cast<double>(opusKbps) * 0.12) : 0.0;
     m.bytesPerPacket = headerBytes + payloadBytes;
     m.wireKbps = static_cast<float>((m.bytesPerPacket * 8.0 * m.packetsPerSec) / 1000.0 + fecKbps);
     m.mtuSafe = m.bytesPerPacket <= 1472;
-    m.opusRateWarning = (codecIdx == 3) && (std::abs(sr - 48000.0) > 100.0);
+    m.opusRateWarning = (codecIdx == 3) && !opusSupportedRate;
     m.asrcOff = !asrc;
     return m;
 }

@@ -318,7 +318,14 @@ void LanBridgeAudioProcessorEditor::setTransportMode(int transportIdx) {
     const juce::String curHost = hostEditor_.getText().trim();
     const bool isCurMulti = curHost.startsWith("239.") || curHost.startsWith("224.");
     if (transportIdx == 1 && isCurMulti) {
-        hostEditor_.setText("192.168.1.50", juce::dontSendNotification);
+        juce::String suggested = "192.168.1.50";
+        const auto firstIp = localIpText_.upToFirstOccurrenceOf(",", false, false).trim();
+        const auto parts = juce::StringArray::fromTokens(firstIp, ".", "");
+        if (parts.size() == 4)
+            suggested = parts[0] + "." + parts[1] + "." + parts[2] + ".50";
+        if (!lastStreams_.empty() && lastStreams_[0].senderIp.isNotEmpty())
+            suggested = lastStreams_[0].senderIp;
+        hostEditor_.setText(suggested, juce::dontSendNotification);
         hostEditor_.repaint();
     } else if (transportIdx != 1 && !isCurMulti) {
         hostEditor_.setText("239.255.10.10", juce::dontSendNotification);
@@ -332,7 +339,14 @@ void LanBridgeAudioProcessorEditor::handlePresetClick(int presetIndex) {
     const bool isCurMulti = curHost.startsWith("239.") || curHost.startsWith("224.");
     const bool wantsUnicast = (presetIndex == 1 || presetIndex == 2);
     if (wantsUnicast && isCurMulti) {
-        hostEditor_.setText("192.168.1.50", juce::dontSendNotification);
+        juce::String suggested = "192.168.1.50";
+        const auto firstIp = localIpText_.upToFirstOccurrenceOf(",", false, false).trim();
+        const auto parts = juce::StringArray::fromTokens(firstIp, ".", "");
+        if (parts.size() == 4)
+            suggested = parts[0] + "." + parts[1] + "." + parts[2] + ".50";
+        if (!lastStreams_.empty() && lastStreams_[0].senderIp.isNotEmpty())
+            suggested = lastStreams_[0].senderIp;
+        hostEditor_.setText(suggested, juce::dontSendNotification);
         hostEditor_.repaint();
     } else if (!wantsUnicast && !isCurMulti) {
         hostEditor_.setText("239.255.10.10", juce::dontSendNotification);
@@ -439,15 +453,16 @@ void LanBridgeAudioProcessorEditor::timerCallback() {
     startStopButton_.setColour(juce::TextButton::buttonColourId, running ? juce::Colour(0xff3a1d20) : juce::Colour(0xff183524));
     startStopButton_.setColour(juce::TextButton::textColourOffId, running ? juce::Colour(0xfffca5a5) : kGreen);
 
-    // Preset highlight sync
+    // Preset highlight sync (include transport mode so Multicast doesn't masquerade as Wi-Fi Unicast preset)
     const int codecIdx = static_cast<int>(processor_.apvts.getRawParameterValue("codec")->load());
     const int bufIdx = static_cast<int>(processor_.apvts.getRawParameterValue("buffer")->load());
     const int chIdx = static_cast<int>(processor_.apvts.getRawParameterValue("channels")->load());
+    const int trIdx = processor_.getSelectedTransportMode();
     const bool presetActive[4] = {
-        codecIdx == 0 && bufIdx == 1 && chIdx == 1,
-        codecIdx == 4 && bufIdx == 4 && chIdx == 1,
-        codecIdx == 3 && bufIdx == 3 && chIdx == 1,
-        codecIdx == 1 && bufIdx == 2 && chIdx == 2
+        codecIdx == 0 && bufIdx == 1 && chIdx == 1 && trIdx == 0,
+        codecIdx == 4 && bufIdx == 4 && chIdx == 1 && trIdx == 1,
+        codecIdx == 3 && bufIdx == 3 && chIdx == 1 && trIdx == 1,
+        codecIdx == 1 && bufIdx == 2 && chIdx == 2 && trIdx == 0
     };
     for (size_t i = 0; i < presetButtons_.size(); ++i) {
         presetButtons_[i].setColour(juce::TextButton::buttonColourId, presetActive[i] ? juce::Colour(0xff2c2416) : kBgRecess);
@@ -684,7 +699,24 @@ void LanBridgeAudioProcessorEditor::paint(juce::Graphics& g) {
     const int codecIdxDiag = static_cast<int>(processor_.apvts.getRawParameterValue("codec")->load());
     const uint64_t droppedDiag = processor_.transport.getDroppedPackets();
     const juce::String sysErr = processor_.getSystemAudioError();
-    if (processor_.getSelectedTransportMode() == 0 && droppedDiag > 20) {
+    const juce::String activeHostDiag = processor_.transport.getActiveHost().trim();
+    const auto localIpTokens = juce::StringArray::fromTokens(localIpText_, ", ", "");
+    const bool isSelfUnicastTx = isTx && processor_.getSelectedTransportMode() == 1
+        && activeHostDiag.isNotEmpty()
+        && localIpTokens.contains(activeHostDiag);
+
+    if (!processor_.transport.isBindOk()) {
+        drawDiag(611, kRed, tr("ПОМИЛКА ПОРТУ ") + juce::String(processor_.transport.getActivePort())
+            + tr(": зайнятий або заблокований (код ") + juce::String(processor_.transport.getLastSocketError())
+            + tr("). Закрийте іншу копію або змініть порт."));
+    } else if (isTx && processor_.transport.getSendErrors() > 0) {
+        drawDiag(611, kRed, tr("ПОМИЛКА ВІДПРАВКИ UDP (x") + juce::String(processor_.transport.getSendErrors())
+            + tr(", код ") + juce::String(processor_.transport.getLastSocketError())
+            + tr("): перевірте IP приймача і фаєрвол Windows."));
+    } else if (isSelfUnicastTx) {
+        drawDiag(611, kRed, tr("УВАГА Unicast: вписано IP цього ж ПК (") + activeHostDiag
+            + tr("). Вкажіть IP ПРИЙМАЧА та натисніть «Застосувати»."));
+    } else if (processor_.getSelectedTransportMode() == 0 && droppedDiag > 20) {
         drawDiag(611, kRed, tr("ВТРАТИ НА MULTICAST: Wi-Fi ріже multicast! Перемкніть TX і RX на Unicast (IP приймача)."));
     } else if (isTx && processor_.isSystemAudioActive() && sysErr.isNotEmpty()) {
         drawDiag(611, kRed, tr("Звук ПК (Loopback): ") + sysErr);

@@ -11,6 +11,7 @@
   #include <sys/socket.h>
   #include <netinet/in.h>
   #include <arpa/inet.h>
+  #include <cerrno>
 #endif
 
 namespace lanbridge {
@@ -101,10 +102,20 @@ void UdpAudioTransport::startSender(const TransportConfig& cfg) {
     reorderedPackets_.store(0, std::memory_order_relaxed);
     ignoredPackets_.store(0, std::memory_order_relaxed);
     authFailedPackets_.store(0, std::memory_order_relaxed);
+    sendErrors_.store(0, std::memory_order_relaxed);
+    lastSocketError_.store(0, std::memory_order_relaxed);
 
     socket_ = std::make_unique<juce::DatagramSocket>(false);
     socket_->setEnablePortReuse(true);
-    socket_->bindToPort(0);
+    const bool bound = socket_->bindToPort(0);
+    bindOk_.store(bound, std::memory_order_relaxed);
+    if (!bound) {
+#if defined(_WIN32)
+        lastSocketError_.store(WSAGetLastError(), std::memory_order_relaxed);
+#else
+        lastSocketError_.store(errno, std::memory_order_relaxed);
+#endif
+    }
 
     const auto rawSock = socket_->getRawSocketHandle();
     if (rawSock >= 0) {
@@ -203,10 +214,20 @@ void UdpAudioTransport::startReceiver(const TransportConfig& cfg) {
     reorderedPackets_.store(0, std::memory_order_relaxed);
     ignoredPackets_.store(0, std::memory_order_relaxed);
     authFailedPackets_.store(0, std::memory_order_relaxed);
+    sendErrors_.store(0, std::memory_order_relaxed);
+    lastSocketError_.store(0, std::memory_order_relaxed);
 
     socket_ = std::make_unique<juce::DatagramSocket>(false);
     socket_->setEnablePortReuse(true);
-    socket_->bindToPort(activePort_);
+    const bool bound = socket_->bindToPort(activePort_);
+    bindOk_.store(bound, std::memory_order_relaxed);
+    if (!bound) {
+#if defined(_WIN32)
+        lastSocketError_.store(WSAGetLastError(), std::memory_order_relaxed);
+#else
+        lastSocketError_.store(errno, std::memory_order_relaxed);
+#endif
+    }
 
     const auto rawSock = socket_->getRawSocketHandle();
     if (rawSock >= 0) {
@@ -446,6 +467,13 @@ void UdpAudioTransport::run() {
                     if (sent > 0) {
                         packetsTransferred_.fetch_add(1, std::memory_order_relaxed);
                         bytesTransferred_.fetch_add(static_cast<uint64_t>(sent), std::memory_order_relaxed);
+                    } else {
+                        sendErrors_.fetch_add(1, std::memory_order_relaxed);
+#if defined(_WIN32)
+                        lastSocketError_.store(WSAGetLastError(), std::memory_order_relaxed);
+#else
+                        lastSocketError_.store(errno, std::memory_order_relaxed);
+#endif
                     }
                 }
             }

@@ -1115,6 +1115,9 @@ public:
     uint64_t getReorderedPackets() const noexcept { return reorderedPackets_.load(std::memory_order_relaxed); }
     uint64_t getIgnoredPackets() const noexcept { return ignoredPackets_.load(std::memory_order_relaxed); }
     uint64_t getAuthFailedPackets() const noexcept { return authFailedPackets_.load(std::memory_order_relaxed); }
+    uint64_t getSendErrors() const noexcept { return sendErrors_.load(std::memory_order_relaxed); }
+    bool isBindOk() const noexcept { return bindOk_.load(std::memory_order_relaxed); }
+    int getLastSocketError() const noexcept { return lastSocketError_.load(std::memory_order_relaxed); }
     bool isEncryptionEnabled() const noexcept { return encryptionEnabled_.load(std::memory_order_relaxed); }
     uint32_t getActiveStreamId() const noexcept { return streamId_.load(std::memory_order_relaxed); }
     int getLastRxChannels() const noexcept { return lastRxChannels_.load(std::memory_order_relaxed); }
@@ -1197,6 +1200,9 @@ private:
     std::atomic<uint64_t> reorderedPackets_ { 0 };
     std::atomic<uint64_t> ignoredPackets_ { 0 };
     std::atomic<uint64_t> authFailedPackets_ { 0 };
+    std::atomic<uint64_t> sendErrors_ { 0 };
+    std::atomic<bool> bindOk_ { true };
+    std::atomic<int> lastSocketError_ { 0 };
 };
 
 } // namespace lanbridge
@@ -1215,6 +1221,7 @@ private:
   #include <sys/socket.h>
   #include <netinet/in.h>
   #include <arpa/inet.h>
+  #include <cerrno>
 #endif
 
 namespace lanbridge {
@@ -1305,10 +1312,20 @@ void UdpAudioTransport::startSender(const TransportConfig& cfg) {
     reorderedPackets_.store(0, std::memory_order_relaxed);
     ignoredPackets_.store(0, std::memory_order_relaxed);
     authFailedPackets_.store(0, std::memory_order_relaxed);
+    sendErrors_.store(0, std::memory_order_relaxed);
+    lastSocketError_.store(0, std::memory_order_relaxed);
 
     socket_ = std::make_unique<juce::DatagramSocket>(false);
     socket_->setEnablePortReuse(true);
-    socket_->bindToPort(0);
+    const bool bound = socket_->bindToPort(0);
+    bindOk_.store(bound, std::memory_order_relaxed);
+    if (!bound) {
+#if defined(_WIN32)
+        lastSocketError_.store(WSAGetLastError(), std::memory_order_relaxed);
+#else
+        lastSocketError_.store(errno, std::memory_order_relaxed);
+#endif
+    }
 
     const auto rawSock = socket_->getRawSocketHandle();
     if (rawSock >= 0) {
@@ -1407,10 +1424,20 @@ void UdpAudioTransport::startReceiver(const TransportConfig& cfg) {
     reorderedPackets_.store(0, std::memory_order_relaxed);
     ignoredPackets_.store(0, std::memory_order_relaxed);
     authFailedPackets_.store(0, std::memory_order_relaxed);
+    sendErrors_.store(0, std::memory_order_relaxed);
+    lastSocketError_.store(0, std::memory_order_relaxed);
 
     socket_ = std::make_unique<juce::DatagramSocket>(false);
     socket_->setEnablePortReuse(true);
-    socket_->bindToPort(activePort_);
+    const bool bound = socket_->bindToPort(activePort_);
+    bindOk_.store(bound, std::memory_order_relaxed);
+    if (!bound) {
+#if defined(_WIN32)
+        lastSocketError_.store(WSAGetLastError(), std::memory_order_relaxed);
+#else
+        lastSocketError_.store(errno, std::memory_order_relaxed);
+#endif
+    }
 
     const auto rawSock = socket_->getRawSocketHandle();
     if (rawSock >= 0) {
@@ -1650,6 +1677,13 @@ void UdpAudioTransport::run() {
                     if (sent > 0) {
                         packetsTransferred_.fetch_add(1, std::memory_order_relaxed);
                         bytesTransferred_.fetch_add(static_cast<uint64_t>(sent), std::memory_order_relaxed);
+                    } else {
+                        sendErrors_.fetch_add(1, std::memory_order_relaxed);
+#if defined(_WIN32)
+                        lastSocketError_.store(WSAGetLastError(), std::memory_order_relaxed);
+#else
+                        lastSocketError_.store(errno, std::memory_order_relaxed);
+#endif
                     }
                 }
             }
@@ -2430,30 +2464,52 @@ ${targetName}Metrics ${targetName}AudioProcessor::getStreamMetrics() const {
 
     m.packetsPerSec = static_cast<float>(sr / static_cast<double>(buf));
 
+    const bool opusSupportedRate = (std::abs(sr - 8000.0) < 50.0)
+                                || (std::abs(sr - 12000.0) < 50.0)
+                                || (std::abs(sr - 16000.0) < 50.0)
+                                || (std::abs(sr - 24000.0) < 50.0)
+                                || (std::abs(sr - 48000.0) < 50.0);
+    const bool opusWillFallback = (codecIdx == 3) && (!opusSupportedRate || m.activeChannels > 2);
+    const int effectiveCodecIdx = opusWillFallback ? 0 : codecIdx;
+
+    const bool enc = transport.isEncryptionEnabled() || getPskKey().isNotEmpty();
+    const int headerBytes = (transportIdx == 2 ? 56 : 52) + (enc ? 16 : 0);
+    const int maxPlain = enc ? 1420 : 1436;
+
+    int effFrames = buf;
+    if (effectiveCodecIdx == 0 || effectiveCodecIdx == 2) {
+        effFrames = juce::jlimit(32, buf, maxPlain / juce::jmax(1, m.activeChannels * 3));
+    } else if (effectiveCodecIdx == 1) {
+        effFrames = juce::jlimit(32, buf, maxPlain / juce::jmax(1, m.activeChannels * 2));
+    } else if (effectiveCodecIdx == 4) {
+        const int hdr = m.activeChannels * 4;
+        const int avail = juce::jmax(0, maxPlain - hdr);
+        effFrames = juce::jlimit(32, buf, (avail * 2) / juce::jmax(1, m.activeChannels) + 1);
+    } else if (effectiveCodecIdx == 5) {
+        effFrames = juce::jlimit(32, buf, maxPlain / juce::jmax(1, m.activeChannels));
+    }
+    m.packetsPerSec = static_cast<float>(sr / static_cast<double>(effFrames));
+
     int payloadBytes = 0;
-    if (codecIdx == 0 || codecIdx == 2) {
-        // Both PCM24 and FLAC currently emit honest lossless 24-bit PCM on the wire
-        payloadBytes = buf * m.activeChannels * 3;
-    } else if (codecIdx == 1) {
-        payloadBytes = buf * m.activeChannels * 2;
-    } else if (codecIdx == 4) {
-        // IMA-ADPCM 4:1: 4 bytes/ch header + 1 nibble per remaining sample
-        payloadBytes = m.activeChannels * 4 + (((buf - 1) * m.activeChannels + 1) >> 1);
-    } else if (codecIdx == 5) {
-        // G.711 mu-law: 1 byte/sample
-        payloadBytes = buf * m.activeChannels;
+    if (effectiveCodecIdx == 0 || effectiveCodecIdx == 2) {
+        // Both PCM24 and FLAC (and Opus fallback) emit lossless 24-bit PCM on the wire
+        payloadBytes = effFrames * m.activeChannels * 3;
+    } else if (effectiveCodecIdx == 1) {
+        payloadBytes = effFrames * m.activeChannels * 2;
+    } else if (effectiveCodecIdx == 4) {
+        payloadBytes = m.activeChannels * 4 + (((effFrames - 1) * m.activeChannels + 1) >> 1);
+    } else if (effectiveCodecIdx == 5) {
+        payloadBytes = effFrames * m.activeChannels;
     } else {
         const double opusBps = static_cast<double>(opusKbps) * 1000.0 * (std::max)(1.0, static_cast<double>(m.activeChannels) / 2.0);
         payloadBytes = static_cast<int>(std::ceil(opusBps / 8.0 / m.packetsPerSec));
     }
 
-    const double fecKbps = (fec && codecIdx == 3) ? (static_cast<double>(opusKbps) * 0.12) : 0.0;
-    const bool enc = transport.isEncryptionEnabled() || getPskKey().isNotEmpty();
-    const int headerBytes = (transportIdx == 2 ? 56 : 52) + (enc ? 16 : 0);
+    const double fecKbps = (fec && effectiveCodecIdx == 3) ? (static_cast<double>(opusKbps) * 0.12) : 0.0;
     m.bytesPerPacket = headerBytes + payloadBytes;
     m.wireKbps = static_cast<float>((m.bytesPerPacket * 8.0 * m.packetsPerSec) / 1000.0 + fecKbps);
     m.mtuSafe = m.bytesPerPacket <= 1472;
-    m.opusRateWarning = (codecIdx == 3) && (std::abs(sr - 48000.0) > 100.0);
+    m.opusRateWarning = (codecIdx == 3) && !opusSupportedRate;
     m.asrcOff = !asrc;
     return m;
 }
@@ -3303,7 +3359,14 @@ void ${targetName}AudioProcessorEditor::setTransportMode(int transportIdx) {
     const juce::String curHost = hostEditor_.getText().trim();
     const bool isCurMulti = curHost.startsWith("239.") || curHost.startsWith("224.");
     if (transportIdx == 1 && isCurMulti) {
-        hostEditor_.setText("192.168.1.50", juce::dontSendNotification);
+        juce::String suggested = "192.168.1.50";
+        const auto firstIp = localIpText_.upToFirstOccurrenceOf(",", false, false).trim();
+        const auto parts = juce::StringArray::fromTokens(firstIp, ".", "");
+        if (parts.size() == 4)
+            suggested = parts[0] + "." + parts[1] + "." + parts[2] + ".50";
+        if (!lastStreams_.empty() && lastStreams_[0].senderIp.isNotEmpty())
+            suggested = lastStreams_[0].senderIp;
+        hostEditor_.setText(suggested, juce::dontSendNotification);
         hostEditor_.repaint();
     } else if (transportIdx != 1 && !isCurMulti) {
         hostEditor_.setText("239.255.10.10", juce::dontSendNotification);
@@ -3317,7 +3380,14 @@ void ${targetName}AudioProcessorEditor::handlePresetClick(int presetIndex) {
     const bool isCurMulti = curHost.startsWith("239.") || curHost.startsWith("224.");
     const bool wantsUnicast = (presetIndex == 1 || presetIndex == 2);
     if (wantsUnicast && isCurMulti) {
-        hostEditor_.setText("192.168.1.50", juce::dontSendNotification);
+        juce::String suggested = "192.168.1.50";
+        const auto firstIp = localIpText_.upToFirstOccurrenceOf(",", false, false).trim();
+        const auto parts = juce::StringArray::fromTokens(firstIp, ".", "");
+        if (parts.size() == 4)
+            suggested = parts[0] + "." + parts[1] + "." + parts[2] + ".50";
+        if (!lastStreams_.empty() && lastStreams_[0].senderIp.isNotEmpty())
+            suggested = lastStreams_[0].senderIp;
+        hostEditor_.setText(suggested, juce::dontSendNotification);
         hostEditor_.repaint();
     } else if (!wantsUnicast && !isCurMulti) {
         hostEditor_.setText("239.255.10.10", juce::dontSendNotification);
@@ -3424,15 +3494,16 @@ void ${targetName}AudioProcessorEditor::timerCallback() {
     startStopButton_.setColour(juce::TextButton::buttonColourId, running ? juce::Colour(0xff3a1d20) : juce::Colour(0xff183524));
     startStopButton_.setColour(juce::TextButton::textColourOffId, running ? juce::Colour(0xfffca5a5) : kGreen);
 
-    // Preset highlight sync
+    // Preset highlight sync (include transport mode so Multicast doesn't masquerade as Wi-Fi Unicast preset)
     const int codecIdx = static_cast<int>(processor_.apvts.getRawParameterValue("codec")->load());
     const int bufIdx = static_cast<int>(processor_.apvts.getRawParameterValue("buffer")->load());
     const int chIdx = static_cast<int>(processor_.apvts.getRawParameterValue("channels")->load());
+    const int trIdx = processor_.getSelectedTransportMode();
     const bool presetActive[4] = {
-        codecIdx == 0 && bufIdx == 1 && chIdx == 1,
-        codecIdx == 4 && bufIdx == 4 && chIdx == 1,
-        codecIdx == 3 && bufIdx == 3 && chIdx == 1,
-        codecIdx == 1 && bufIdx == 2 && chIdx == 2
+        codecIdx == 0 && bufIdx == 1 && chIdx == 1 && trIdx == 0,
+        codecIdx == 4 && bufIdx == 4 && chIdx == 1 && trIdx == 1,
+        codecIdx == 3 && bufIdx == 3 && chIdx == 1 && trIdx == 1,
+        codecIdx == 1 && bufIdx == 2 && chIdx == 2 && trIdx == 0
     };
     for (size_t i = 0; i < presetButtons_.size(); ++i) {
         presetButtons_[i].setColour(juce::TextButton::buttonColourId, presetActive[i] ? juce::Colour(0xff2c2416) : kBgRecess);
@@ -3669,7 +3740,24 @@ void ${targetName}AudioProcessorEditor::paint(juce::Graphics& g) {
     const int codecIdxDiag = static_cast<int>(processor_.apvts.getRawParameterValue("codec")->load());
     const uint64_t droppedDiag = processor_.transport.getDroppedPackets();
     const juce::String sysErr = processor_.getSystemAudioError();
-    if (processor_.getSelectedTransportMode() == 0 && droppedDiag > 20) {
+    const juce::String activeHostDiag = processor_.transport.getActiveHost().trim();
+    const auto localIpTokens = juce::StringArray::fromTokens(localIpText_, ", ", "");
+    const bool isSelfUnicastTx = isTx && processor_.getSelectedTransportMode() == 1
+        && activeHostDiag.isNotEmpty()
+        && localIpTokens.contains(activeHostDiag);
+
+    if (!processor_.transport.isBindOk()) {
+        drawDiag(611, kRed, tr("ПОМИЛКА ПОРТУ ") + juce::String(processor_.transport.getActivePort())
+            + tr(": зайнятий або заблокований (код ") + juce::String(processor_.transport.getLastSocketError())
+            + tr("). Закрийте іншу копію або змініть порт."));
+    } else if (isTx && processor_.transport.getSendErrors() > 0) {
+        drawDiag(611, kRed, tr("ПОМИЛКА ВІДПРАВКИ UDP (x") + juce::String(processor_.transport.getSendErrors())
+            + tr(", код ") + juce::String(processor_.transport.getLastSocketError())
+            + tr("): перевірте IP приймача і фаєрвол Windows."));
+    } else if (isSelfUnicastTx) {
+        drawDiag(611, kRed, tr("УВАГА Unicast: вписано IP цього ж ПК (") + activeHostDiag
+            + tr("). Вкажіть IP ПРИЙМАЧА та натисніть «Застосувати»."));
+    } else if (processor_.getSelectedTransportMode() == 0 && droppedDiag > 20) {
         drawDiag(611, kRed, tr("ВТРАТИ НА MULTICAST: Wi-Fi ріже multicast! Перемкніть TX і RX на Unicast (IP приймача)."));
     } else if (isTx && processor_.isSystemAudioActive() && sysErr.isNotEmpty()) {
         drawDiag(611, kRed, tr("Звук ПК (Loopback): ") + sysErr);

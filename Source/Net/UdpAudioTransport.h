@@ -52,6 +52,9 @@ public:
     uint64_t getReorderedPackets() const noexcept { return reorderedPackets_.load(std::memory_order_relaxed); }
     uint64_t getIgnoredPackets() const noexcept { return ignoredPackets_.load(std::memory_order_relaxed); }
     uint64_t getAuthFailedPackets() const noexcept { return authFailedPackets_.load(std::memory_order_relaxed); }
+    uint64_t getSendErrors() const noexcept { return sendErrors_.load(std::memory_order_relaxed); }
+    bool isBindOk() const noexcept { return bindOk_.load(std::memory_order_relaxed); }
+    int getLastSocketError() const noexcept { return lastSocketError_.load(std::memory_order_relaxed); }
     bool isEncryptionEnabled() const noexcept { return encryptionEnabled_.load(std::memory_order_relaxed); }
     uint32_t getActiveStreamId() const noexcept { return streamId_.load(std::memory_order_relaxed); }
     int getLastRxChannels() const noexcept { return lastRxChannels_.load(std::memory_order_relaxed); }
@@ -134,6 +137,9 @@ private:
     std::atomic<uint64_t> reorderedPackets_ { 0 };
     std::atomic<uint64_t> ignoredPackets_ { 0 };
     std::atomic<uint64_t> authFailedPackets_ { 0 };
+    std::atomic<uint64_t> sendErrors_ { 0 };
+    std::atomic<bool> bindOk_ { true };
+    std::atomic<int> lastSocketError_ { 0 };
 };
 
 } // namespace lanbridge
