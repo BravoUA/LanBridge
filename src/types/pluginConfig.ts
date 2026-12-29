@@ -205,8 +205,8 @@ export const STUDIO_PRESETS: StudioPreset[] = [
 
 export const DEFAULT_CONFIG: PluginConfig = {
   pluginName: 'LanBridge',
-  manufacturer: 'OpenAudio',
-  bundleId: 'org.openaudio.lanbridge',
+  manufacturer: 'BravoUA',
+  bundleId: 'com.bravoua.lanbridge',
   version: '1.1.0',
   license: 'MIT',
   role: 'tx',

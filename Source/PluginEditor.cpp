@@ -532,9 +532,17 @@ void LanBridgeAudioProcessorEditor::paint(juce::Graphics& g) {
         titleX = 64;
     }
 
+    const auto titleFont = juce::FontOptions(20.0f, juce::Font::bold);
+    const juce::String titleStr = "LanBridge";
     g.setColour(kTextMain);
-    g.setFont(juce::FontOptions(20.0f, juce::Font::bold));
-    g.drawText("LanBridge", titleX, 9, 160, 24, juce::Justification::left);
+    g.setFont(titleFont);
+    g.drawText(titleStr, titleX, 9, 260, 24, juce::Justification::left);
+    const int brandX = titleX + static_cast<int>(juce::GlyphArrangement::getStringWidth(juce::Font(titleFont), titleStr)) + 10;
+    if (brandX < 420) {
+        g.setColour(kTextMuted);
+        g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
+        g.drawText("BravoUA", brandX, 14, 490 - brandX, 16, juce::Justification::left);
+    }
 
     const bool running = processor_.isStreamRunning();
     const bool isTx = processor_.apvts.getRawParameterValue("mode")->load() < 0.5f;

@@ -16,7 +16,7 @@
    .\install-windows.ps1
    ```
    Скрипт автоматично створить `C:\ProgramData\obs-studio\plugins\obs-lanbridge\bin\64bit\` і скопіює `obs-lanbridge.dll`.
-3. Перезапустіть **OBS Studio** → **Sources** → **`+`** → **LanBridge Audio Input**.
+3. Перезапустіть **OBS Studio** → **Sources** → **`+`** → **BravoUA: LanBridge Audio Input**.
 4. Вкажіть `Multicast / Sender IP` (`239.255.10.10`), `UDP Port` (`49160`), за потреби `Stream Name Filter` і `PSK`.
 
 ## Встановлення (Linux)

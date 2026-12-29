@@ -70,15 +70,15 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Assets/LanBridgeIcon.png")
 endif()
 
 juce_add_plugin(LanBridge
-    COMPANY_NAME "OpenAudio"
-    BUNDLE_ID "org.openaudio.lanbridge"
+    COMPANY_NAME "BravoUA"
+    BUNDLE_ID "com.bravoua.lanbridge"
     IS_SYNTH FALSE
     NEEDS_MIDI_INPUT FALSE
     NEEDS_MIDI_OUTPUT FALSE
     IS_MIDI_EFFECT FALSE
     EDITOR_WANTS_KEYBOARD_FOCUS TRUE
     COPY_PLUGIN_AFTER_BUILD FALSE
-    PLUGIN_MANUFACTURER_CODE Open
+    PLUGIN_MANUFACTURER_CODE Brav
     PLUGIN_CODE LanB
     FORMATS VST3 AU Standalone
     PRODUCT_NAME "LanBridge"
@@ -86,7 +86,7 @@ juce_add_plugin(LanBridge
 )
 
 clap_juce_extensions_plugin(TARGET LanBridge
-    CLAP_ID "org.openaudio.lanbridge"
+    CLAP_ID "com.bravoua.lanbridge"
     CLAP_FEATURES audio-effect utility
 )
 

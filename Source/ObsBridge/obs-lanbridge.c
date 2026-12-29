@@ -52,7 +52,7 @@ OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("obs-lanbridge", "en-US")
 
 const char *obs_module_description(void) {
-    return "LanBridge low-latency LAN audio receiver (PCM24 / PCM16 / Opus, Stream Name filter, PSK).";
+    return "BravoUA LanBridge low-latency LAN audio receiver (PCM24 / PCM16 / Opus / ADPCM / mu-law, Stream Name filter, PSK).";
 }
 
 #define LANB_MAGIC          0x424E414Cu
@@ -633,7 +633,7 @@ static void lanb_start_worker(struct lanbridge_source *ctx) {
 
 static const char *lanb_get_name(void *unused) {
     UNUSED_PARAMETER(unused);
-    return "LanBridge Audio Input";
+    return "BravoUA: LanBridge Audio Input";
 }
 
 static obs_properties_t *lanb_properties(void *unused) {

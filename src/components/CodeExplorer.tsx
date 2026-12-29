@@ -115,6 +115,10 @@ export function CodeExplorer({ config, onChange }: CodeExplorerProps) {
             onChange={(e) => onChange('bundleId', e.target.value)}
             className="w-full px-3 py-2 text-xs font-mono bg-[#0f1115] border border-[#262b36] rounded-lg text-[#e6e9ef] focus:border-[#e5a93b] focus:outline-none"
           />
+          <p className="text-[11px] text-[#9aa3b2]">
+            Усі плагіни з однаковим полем «Автор / організація» (напр. BravoUA) та префіксом
+            Bundle ID групуються в DAW в одну папку виробника.
+          </p>
         </div>
         <div className="space-y-1">
           <label htmlFor="meta-ver" className="text-xs text-[#9aa3b2]">

@@ -104,6 +104,9 @@ export default function App() {
               className="w-8 h-8 rounded-lg object-cover border border-[#262b36]"
             />
             <span>LanBridge</span>
+            <span className="text-[11px] font-semibold text-[#9aa3b2] tracking-wide mt-0.5">
+              {config.manufacturer}
+            </span>
           </button>
 
           {/* Zone 2: 4 concise single-line nav links */}

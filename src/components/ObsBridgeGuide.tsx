@@ -237,7 +237,7 @@ export function ObsBridgeGuide({ config, metrics }: ObsBridgeGuideProps) {
               <CopyCommandBlock title="Куди копіювати плагін для Reaper" command={reaperPluginPath} />
               <p className="text-xs text-[#9aa3b2]">
                 Після перезапуску OBS натисніть «+» у панелі Sources → оберіть{' '}
-                <strong className="text-[#e6e9ef]">LanBridge Audio Input</strong>, вкажіть
+                <strong className="text-[#e6e9ef]">BravoUA: LanBridge Audio Input</strong>, вкажіть
                 IP <code className="font-mono text-[#e6e9ef]">{config.targetHost}</code>, порт{' '}
                 <code className="font-mono text-[#e6e9ef]">{config.port}</code>, за потреби{' '}
                 <strong className="text-[#e6e9ef]">Stream Name Filter</strong>{' '}

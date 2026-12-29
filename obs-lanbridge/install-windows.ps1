@@ -23,4 +23,4 @@ if (Test-Path $srcLocale) {
 }
 
 Write-Host "Installed obs-lanbridge to: $destRoot" -ForegroundColor Green
-Write-Host "Restart OBS Studio and add source: LanBridge Audio Input" -ForegroundColor Cyan
+Write-Host "Restart OBS Studio and add source: BravoUA: LanBridge Audio Input" -ForegroundColor Cyan
