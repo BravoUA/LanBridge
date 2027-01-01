@@ -56,6 +56,8 @@ option(ENABLE_OPUS "Enable Opus restricted low-delay codec with FEC" ON)
 option(ENABLE_DISCOVERY "Enable automatic LAN stream discovery beacons" ${config.enableDiscovery ? 'ON' : 'OFF'})
 option(ENABLE_ASRC "Enable adaptive clock-drift compensation" ${config.enableDriftAsrc ? 'ON' : 'OFF'})
 option(ENABLE_ENCRYPTION "Enable optional PSK authenticated encryption" ${config.enableEncryption ? 'ON' : 'OFF'})
+option(ENABLE_ASIO "Enable Steinberg ASIO SDK for 18ch XR18 Windows Standalone capture" OFF)
+set(ASIO_SDK_DIR "" CACHE PATH "Path to Steinberg ASIO SDK root (containing common/iasiodrv.h)")
 
 include(FetchContent)
 
@@ -138,11 +140,17 @@ target_sources(${targetName} PRIVATE
     Source/PluginProcessor.cpp
     Source/PluginEditor.cpp
     Source/Audio/SystemAudioCapture.cpp
+    Source/Audio/MultiChannelCapture.cpp
     Source/Codec/AudioCodec.cpp
     Source/Net/UdpAudioTransport.cpp
 )
 
 target_include_directories(${targetName} PRIVATE Source)
+if(ENABLE_ASIO AND WIN32 AND ASIO_SDK_DIR)
+    target_include_directories(${targetName} PRIVATE "\${ASIO_SDK_DIR}/common")
+    target_compile_definitions(${targetName} PUBLIC JUCE_ASIO=1)
+    message(STATUS "ASIO enabled using SDK: \${ASIO_SDK_DIR}")
+endif()
 
 target_compile_definitions(${targetName} PUBLIC
     JUCE_WEB_BROWSER=0
@@ -215,18 +223,23 @@ namespace lanbridge {
 static constexpr uint32_t kMagic = 0x424E414Cu; // "LANB"
 static constexpr uint32_t kBeaconMagic = 0x4E43424Cu; // "LBCN" discovery beacon
 static constexpr uint8_t  kProtocolVersion = 3;
+static constexpr uint8_t  kProtocolVersionV4 = 4; // Multi-channel phase-locked chunked frame (up to 32 ch, e.g. XR18)
+static constexpr uint8_t  kMaxChannels = 32;
 static constexpr uint16_t kDefaultPort = ${config.port};
 static constexpr uint16_t kDiscoveryPort = ${Math.min(65535, config.port + 1)};
 static constexpr const char* kDefaultMulticast = "${config.targetHost}";
-static constexpr uint16_t kMaxUdpPayload = 1436; // MTU-safe with 28-byte header + 16-byte AEAD tag
+static constexpr uint16_t kMaxUdpPayload = 1436;    // v3: MTU-safe with 28-byte header + 16-byte AEAD tag
+static constexpr uint16_t kMaxChunkPayload = 1396;  // v4: MTU-safe with 32-byte header + 16-byte AEAD tag
+static constexpr uint8_t  kMaxChunksPerFrame = 64;  // Fits in a uint64_t completion mask
+static constexpr uint16_t kMaxFramePayload = 49152; // Up to 32 ch * 512 smp * 3 B (18 ch * 512 smp * 3 B = 27648 B)
 
 enum class CodecId : uint8_t {
     PCM24 = 0, // Uncompressed 24-bit signed int (Lossless)
     PCM16 = 1, // Uncompressed 16-bit signed int (Lossless)
     FLAC  = 2, // Low-latency streaming (currently emits lossless PCM24 for cross-plugin compatibility)
-    Opus  = 3, // Restricted low-delay Opus with FEC/PLC (8/12/16/24/48 kHz)
-    Adpcm = 4, // Fast packet-independent IMA-ADPCM 4:1 (~355 kbps stereo @ 44.1 kHz)
-    MuLaw = 5, // Fast ITU-T G.711 mu-law 8-bit (~706 kbps stereo @ 44.1 kHz)
+    Opus  = 3, // Restricted low-delay Opus with FEC/PLC (8/12/16/24/48 kHz, 1-2 ch)
+    Adpcm = 4, // Fast packet-independent IMA-ADPCM 4:1
+    MuLaw = 5, // Fast ITU-T G.711 mu-law 8-bit
 };
 
 enum class PacketFlags : uint8_t {
@@ -258,6 +271,7 @@ inline uint32_t hashStreamName(const char* name) noexcept {
 }
 
 #pragma pack(push, 1)
+// Protocol v3 (28 bytes): used for 1/2/4-channel streams (e.g. PCToOBS — 100% obs-lanbridge compatible)
 struct FrameHeader {
     uint32_t magic;          // kMagic ("LANB")
     uint8_t  version;        // kProtocolVersion (3)
@@ -272,11 +286,30 @@ struct FrameHeader {
     uint16_t payloadBytes;   // Encoded payload length in bytes
 };
 
+// Protocol v4 (32 bytes): used for >4-channel streams (e.g. 18ch MixToPC from Behringer X AIR XR18).
+// All chunks of the same audio frame share identical sequence & timestamp for exact phase coherence.
+struct FrameHeaderV4 {
+    uint32_t magic;             // kMagic ("LANB")
+    uint8_t  version;           // kProtocolVersionV4 (4)
+    uint8_t  codec;             // static_cast<uint8_t>(CodecId)
+    uint8_t  channels;          // 1..32 (e.g. 18 for XR18)
+    uint8_t  flags;             // PacketFlags bitmask
+    uint32_t streamId;          // FNV-1a hash of Stream Name (0 = wildcard)
+    uint32_t sequence;          // Monotonic FRAME sequence number (shared across all chunks of a frame)
+    uint32_t timestamp;         // Sample clock timestamp (mod 2^32)
+    uint32_t sampleRate;        // 44100 / 48000 / 96000
+    uint16_t numFrames;         // Total samples per channel in the complete frame
+    uint16_t payloadBytes;      // Byte length of THIS chunk's payload (includes 16B tag if encrypted)
+    uint8_t  chunkIndex;        // 0 .. chunkCount - 1
+    uint8_t  chunkCount;        // Total chunks in this frame (1..64)
+    uint16_t totalPayloadBytes; // Total unencrypted encoded payload length across all chunks
+};
+
 struct DiscoveryBeacon {
     uint32_t magic;          // kBeaconMagic ("LBCN")
     uint16_t streamPort;     // UDP audio port
     uint8_t  codec;          // Active CodecId
-    uint8_t  channels;       // 1, 2, or 4
+    uint8_t  channels;       // 1..32
     uint32_t sampleRate;     // Hz
     char     streamName[32]; // Null-terminated UTF-8 name
     char     hostLabel[20];  // Sender machine name
@@ -285,6 +318,7 @@ struct DiscoveryBeacon {
 #pragma pack(pop)
 
 static_assert(sizeof(FrameHeader) == 28, "FrameHeader must stay tightly packed (28 bytes)");
+static_assert(sizeof(FrameHeaderV4) == 32, "FrameHeaderV4 must stay tightly packed (32 bytes)");
 static_assert(sizeof(DiscoveryBeacon) == 68, "DiscoveryBeacon must be 68 bytes");
 
 inline bool isHeaderValid(const FrameHeader& hdr) noexcept {
@@ -294,6 +328,18 @@ inline bool isHeaderValid(const FrameHeader& hdr) noexcept {
         && hdr.sampleRate >= 8000 && hdr.sampleRate <= 192000
         && hdr.numFrames >= 1 && hdr.numFrames <= 1024
         && hdr.payloadBytes <= (kMaxUdpPayload + 16);
+}
+
+inline bool isHeaderValidV4(const FrameHeaderV4& hdr) noexcept {
+    return hdr.magic == kMagic
+        && hdr.version == kProtocolVersionV4
+        && hdr.channels >= 1 && hdr.channels <= kMaxChannels
+        && hdr.sampleRate >= 8000 && hdr.sampleRate <= 192000
+        && hdr.numFrames >= 1 && hdr.numFrames <= 1024
+        && hdr.chunkCount >= 1 && hdr.chunkCount <= kMaxChunksPerFrame
+        && hdr.chunkIndex < hdr.chunkCount
+        && hdr.payloadBytes >= 1 && hdr.payloadBytes <= (kMaxChunkPayload + 16)
+        && hdr.totalPayloadBytes >= 1 && hdr.totalPayloadBytes <= kMaxFramePayload;
 }
 
 } // namespace lanbridge
@@ -651,7 +697,7 @@ private:
     void* opusDec_ = nullptr;
     uint32_t opusDecRate_ = 0;
     uint8_t opusDecCh_ = 0;
-    uint8_t adpcmPrevStep_[4] = { 0, 0, 0, 0 };
+    uint8_t adpcmPrevStep_[kMaxChannels] = {};
 
     void releaseHandles() noexcept;
 };
@@ -805,8 +851,8 @@ void AudioCodec::releaseHandles() noexcept {
 bool AudioCodec::configure(const CodecSettings& settings) {
     releaseHandles();
     current_ = settings;
-    current_.channels = static_cast<uint8_t>((std::max)(1, (std::min)(4, static_cast<int>(settings.channels))));
-    for (int c = 0; c < 4; ++c) adpcmPrevStep_[c] = 0;
+    current_.channels = static_cast<uint8_t>((std::max)(1, (std::min)(static_cast<int>(kMaxChannels), static_cast<int>(settings.channels))));
+    for (int c = 0; c < kMaxChannels; ++c) adpcmPrevStep_[c] = 0;
 
 #if defined(LANBRIDGE_HAS_OPUS)
     if (settings.codec == CodecId::Opus && isOpusSampleRate(settings.sampleRate)) {
@@ -874,8 +920,8 @@ size_t AudioCodec::encode(const float* interleaved, int numFrames,
         const size_t bytesNeeded = headerBytes + dataBytes;
         if (bytesNeeded > dstCapacity) { outActualCodec = CodecId::Adpcm; return 0; }
 
-        int32_t pred[4] = { 0, 0, 0, 0 };
-        int stepIdx[4] = { 0, 0, 0, 0 };
+        int32_t pred[kMaxChannels] = {};
+        int stepIdx[kMaxChannels] = {};
         for (int c = 0; c < ch; ++c) {
             const int16_t s0 = floatToInt16(interleaved[c]);
             pred[c] = static_cast<int32_t>(s0);
@@ -969,7 +1015,7 @@ size_t AudioCodec::encode(const float* interleaved, int numFrames,
 int AudioCodec::decode(const uint8_t* src, size_t srcBytes, CodecId codec,
                        uint32_t sampleRate, uint8_t channels,
                        float* interleavedOut, int maxFrames, bool useFec) noexcept {
-    if (interleavedOut == nullptr || maxFrames <= 0 || channels == 0 || channels > 8)
+    if (interleavedOut == nullptr || maxFrames <= 0 || channels == 0 || channels > kMaxChannels)
         return 0;
 
     const int ch = static_cast<int>(channels);
@@ -995,12 +1041,12 @@ int AudioCodec::decode(const uint8_t* src, size_t srcBytes, CodecId codec,
         return frames;
     }
 
-    if (codec == CodecId::Adpcm && src != nullptr && ch <= 4) {
+    if (codec == CodecId::Adpcm && src != nullptr && ch <= kMaxChannels) {
         const size_t headerBytes = static_cast<size_t>(ch) * 4;
         if (srcBytes < headerBytes) return 0;
 
-        int32_t pred[4] = { 0, 0, 0, 0 };
-        int stepIdx[4] = { 0, 0, 0, 0 };
+        int32_t pred[kMaxChannels] = {};
+        int stepIdx[kMaxChannels] = {};
         for (int c = 0; c < ch; ++c) {
             const int16_t s0 = static_cast<int16_t>(
                 static_cast<uint16_t>(src[c * 4 + 0])
@@ -1131,6 +1177,7 @@ public:
     uint32_t getActiveStreamId() const noexcept { return streamId_.load(std::memory_order_relaxed); }
     int getLastRxChannels() const noexcept { return lastRxChannels_.load(std::memory_order_relaxed); }
     int getActiveTxChannels() const noexcept { return activeTxChannels_.load(std::memory_order_relaxed); }
+    int getActiveProtocolVersion() const noexcept { return activeProtocolVersion_.load(std::memory_order_relaxed); }
     int getFifoReadySamples() const noexcept { return fifo_.getNumReady(); }
     int getFifoCapacitySamples() const noexcept { return kRingCapacitySamples; }
     juce::String getActiveHost() const { return activeHost_; }
@@ -1147,19 +1194,37 @@ private:
         uint16_t payloadBytes = 0;
         uint8_t codec = 0;
         uint8_t channels = 2;
-        std::array<uint8_t, kMaxUdpPayload + PacketCipher::kTagBytes> payload {};
+        std::vector<uint8_t> payload;
+    };
+
+    struct ReassemblySlot {
+        bool inUse = false;
+        uint32_t seq = 0;
+        uint32_t sampleRate = 48000;
+        uint16_t numFrames = 0;
+        uint16_t totalPayloadBytes = 0;
+        uint8_t codec = 0;
+        uint8_t channels = 2;
+        uint8_t chunkCount = 1;
+        uint64_t receivedMask = 0;
+        std::vector<uint8_t> data;
     };
 
     void run() override;
     void resetJitterBuffer() noexcept;
+    void submitCompleteFrame(uint32_t seq, uint32_t sampleRate, uint16_t numFrames,
+                             uint8_t codec, uint8_t channels,
+                             const uint8_t* payloadData, size_t payloadLen,
+                             std::vector<float>& scratch, std::vector<float>& resampled);
     void flushReadyJitter(std::vector<float>& scratch, std::vector<float>& resampled, bool forceDrain);
     void decodeAndPush(const JitterSlot* slot, uint32_t expectedSeq,
                        std::vector<float>& scratch, std::vector<float>& resampled);
     static bool isMulticastIp(const juce::String& ip);
     static int computeEffectiveTxFrames(const TransportConfig& cfg) noexcept;
 
-    static constexpr int kRingCapacitySamples = 48000;
+    static constexpr int kRingCapacitySamples = 48000 * 8; // 384k floats (~444 ms @ 18ch 48kHz)
     static constexpr size_t kJitterSlots = 24;
+    static constexpr size_t kReassemblySlots = 6;
 
     juce::AbstractFifo fifo_ { kRingCapacitySamples };
     std::vector<float> ringBuffer_;
@@ -1172,6 +1237,7 @@ private:
     LanDiscovery discovery_;
 
     std::array<JitterSlot, kJitterSlots> jitterRing_ {};
+    std::array<ReassemblySlot, kReassemblySlots> reassembly_ {};
     bool jitterPrimed_ = false;
     bool hasRxSeq_ = false;
     uint32_t nextPlaySeq_ = 0;
@@ -1202,6 +1268,7 @@ private:
     std::atomic<uint32_t> streamId_ { 0 };
     std::atomic<int> lastRxChannels_ { 2 };
     std::atomic<int> activeTxChannels_ { 2 };
+    std::atomic<int> activeProtocolVersion_ { 3 };
     std::atomic<uint64_t> packetsTransferred_ { 0 };
     std::atomic<uint64_t> bytesTransferred_ { 0 };
     std::atomic<uint64_t> overruns_ { 0 };
@@ -1237,7 +1304,12 @@ namespace lanbridge {
 
 UdpAudioTransport::UdpAudioTransport()
     : juce::Thread("LanBridgeNetWorker"),
-      ringBuffer_(kRingCapacitySamples * 4, 0.0f) {}
+      ringBuffer_(static_cast<size_t>(kRingCapacitySamples), 0.0f) {
+    for (auto& slot : jitterRing_)
+        slot.payload.assign(kMaxFramePayload + PacketCipher::kTagBytes, 0);
+    for (auto& r : reassembly_)
+        r.data.assign(kMaxFramePayload, 0);
+}
 
 UdpAudioTransport::~UdpAudioTransport() {
     stopTransport();
@@ -1252,15 +1324,27 @@ bool UdpAudioTransport::isMulticastIp(const juce::String& ip) {
 
 int UdpAudioTransport::computeEffectiveTxFrames(const TransportConfig& cfg) noexcept {
     int requested = (std::max)(32, (std::min)(1024, cfg.framesPerPacket));
-    const int ch = (std::max)(1, (std::min)(4, static_cast<int>(cfg.codec.channels)));
+    const int ch = (std::max)(1, (std::min)(static_cast<int>(kMaxChannels), static_cast<int>(cfg.codec.channels)));
 
+    // Protocol v4 (>4 ch, e.g. 18ch Behringer XR18 MixToPC):
+    // Split full phase-locked frame into MTU-safe UDP chunks under kMaxFramePayload.
+    if (ch > 4) {
+        const int maxFramesCap = 512;
+        requested = (std::min)(requested, maxFramesCap);
+        const int bytesPerFrame = (cfg.codec.codec == CodecId::PCM16 ? 2
+                                 : (cfg.codec.codec == CodecId::MuLaw ? 1 : 3)) * ch;
+        const int maxSafeFrames = (std::max)(32, static_cast<int>(kMaxFramePayload) / (std::max)(1, bytesPerFrame));
+        return (std::min)(requested, maxSafeFrames);
+    }
+
+    // Protocol v3 (1..4 ch, e.g. stereo PCToOBS — 100% obs-lanbridge compatible)
     if (cfg.codec.codec == CodecId::Opus) {
         const int opusFrames = AudioCodec::quantizeOpusFrames(requested, cfg.codec.sampleRate);
         if (opusFrames > 0 && ch <= 2)
             return opusFrames;
     }
 
-    // Clamp frame count strictly inside MTU-safe payload (leaving room for PSK auth tag)
+    // Clamp frame count strictly inside single-packet MTU-safe payload (leaving room for PSK auth tag)
     const size_t maxPlain = cfg.psk.trim().isNotEmpty()
         ? (kMaxUdpPayload - PacketCipher::kTagBytes)
         : kMaxUdpPayload;
@@ -1282,6 +1366,7 @@ int UdpAudioTransport::computeEffectiveTxFrames(const TransportConfig& cfg) noex
 
 void UdpAudioTransport::resetJitterBuffer() noexcept {
     for (auto& slot : jitterRing_) slot.valid = false;
+    for (auto& r : reassembly_) { r.inUse = false; r.receivedMask = 0; }
     jitterPrimed_ = false;
     hasRxSeq_ = false;
     nextPlaySeq_ = 0;
@@ -1304,8 +1389,9 @@ void UdpAudioTransport::startSender(const TransportConfig& cfg) {
     isSenderAtomic_.store(true, std::memory_order_relaxed);
 
     codec_.configure(cfg.codec);
-    const int safeTxCh = (std::max)(1, (std::min)(4, static_cast<int>(codec_.getSettings().channels)));
+    const int safeTxCh = (std::max)(1, (std::min)(static_cast<int>(kMaxChannels), static_cast<int>(codec_.getSettings().channels)));
     activeTxChannels_.store(safeTxCh, std::memory_order_relaxed);
+    activeProtocolVersion_.store(safeTxCh > 4 ? kProtocolVersionV4 : kProtocolVersion, std::memory_order_relaxed);
     const auto trimmedPsk = cfg.psk.trim();
     cipher_.setPassphrase(trimmedPsk.isNotEmpty() ? trimmedPsk.toRawUTF8() : nullptr);
     encryptionEnabled_.store(cipher_.isEnabled(), std::memory_order_relaxed);
@@ -1338,7 +1424,7 @@ void UdpAudioTransport::startSender(const TransportConfig& cfg) {
 
     const auto rawSock = socket_->getRawSocketHandle();
     if (rawSock >= 0) {
-        const int bufBytes = 262144;
+        const int bufBytes = 1048576; // 1 MB TX queue for 18/32ch burst frames
 #if defined(_WIN32)
         setsockopt(static_cast<SOCKET>(rawSock), SOL_SOCKET, SO_SNDBUF,
                    reinterpret_cast<const char*>(&bufBytes), sizeof(bufBytes));
@@ -1420,8 +1506,9 @@ void UdpAudioTransport::startReceiver(const TransportConfig& cfg) {
     const auto trimmedPsk = cfg.psk.trim();
     cipher_.setPassphrase(trimmedPsk.isNotEmpty() ? trimmedPsk.toRawUTF8() : nullptr);
     encryptionEnabled_.store(cipher_.isEnabled(), std::memory_order_relaxed);
-    lastPlayoutCh_ = (std::max)(static_cast<uint8_t>(1), (std::min)(static_cast<uint8_t>(4), cfg.codec.channels));
+    lastPlayoutCh_ = (std::max)(static_cast<uint8_t>(1), (std::min)(kMaxChannels, cfg.codec.channels));
     lastRxChannels_.store(lastPlayoutCh_, std::memory_order_relaxed);
+    activeProtocolVersion_.store(lastPlayoutCh_ > 4 ? kProtocolVersionV4 : kProtocolVersion, std::memory_order_relaxed);
     drift_.prepare(lastPlayoutCh_, framesPerPacket_ * (std::max)(2, jitterPackets_ + 1));
 
     fifo_.reset();
@@ -1450,7 +1537,7 @@ void UdpAudioTransport::startReceiver(const TransportConfig& cfg) {
 
     const auto rawSock = socket_->getRawSocketHandle();
     if (rawSock >= 0) {
-        const int bufBytes = 262144;
+        const int bufBytes = 1048576; // 1 MB RX queue for 18/32ch burst frames
 #if defined(_WIN32)
         setsockopt(static_cast<SOCKET>(rawSock), SOL_SOCKET, SO_RCVBUF,
                    reinterpret_cast<const char*>(&bufBytes), sizeof(bufBytes));
@@ -1581,7 +1668,7 @@ void UdpAudioTransport::decodeAndPush(const JitterSlot* slot, uint32_t /*expecte
         // Genuine packet loss after jitter window expires -> PLC (Opus) or silence concealment
         droppedPackets_.fetch_add(1, std::memory_order_relaxed);
         const int plcMax = (std::max)(1, static_cast<int>(lastPlayoutFrames_));
-        if (static_cast<CodecId>(lastPlayoutCodec_) == CodecId::Opus) {
+        if (static_cast<CodecId>(lastPlayoutCodec_) == CodecId::Opus && lastPlayoutCh_ <= 2) {
             const int plcFrames = codec_.decode(
                 nullptr, 0, CodecId::Opus,
                 lastPlayoutRate_, lastPlayoutCh_,
@@ -1622,10 +1709,101 @@ void UdpAudioTransport::flushReadyJitter(std::vector<float>& scratch, std::vecto
     }
 }
 
+void UdpAudioTransport::submitCompleteFrame(uint32_t seq, uint32_t sampleRate, uint16_t numFrames,
+                                            uint8_t codec, uint8_t channels,
+                                            const uint8_t* payloadData, size_t payloadLen,
+                                            std::vector<float>& scratch, std::vector<float>& resampled) {
+    packetsTransferred_.fetch_add(1, std::memory_order_relaxed);
+
+    // Fast path when jitter == 0: play immediately, suppress duplicates (resync on TX restart)
+    if (jitterPackets_ == 0) {
+        if (hasRxSeq_) {
+            const int32_t diff = static_cast<int32_t>(seq - nextPlaySeq_);
+            const bool txRestart = (seq < 4 && nextPlaySeq_ > 16);
+            if (diff < 0 && diff > -64 && !txRestart) return;
+            if (diff > 0 && diff < 64) {
+                droppedPackets_.fetch_add(static_cast<uint64_t>(diff), std::memory_order_relaxed);
+            }
+        }
+        hasRxSeq_ = true;
+        nextPlaySeq_ = seq + 1;
+
+        auto& direct = jitterRing_[0];
+        if (payloadLen > direct.payload.size()) return;
+        direct.valid = true;
+        direct.seq = seq;
+        direct.sampleRate = sampleRate;
+        direct.numFrames = numFrames;
+        direct.payloadBytes = static_cast<uint16_t>(payloadLen);
+        direct.codec = codec;
+        direct.channels = channels;
+        std::memcpy(direct.payload.data(), payloadData, payloadLen);
+        direct.valid = false;
+        decodeAndPush(&direct, seq, scratch, resampled);
+        return;
+    }
+
+    if (!hasRxSeq_) {
+        hasRxSeq_ = true;
+        nextPlaySeq_ = seq;
+        highestRxSeq_ = seq;
+        jitterPrimed_ = false;
+        jitterCount_ = 0;
+    }
+
+    const int32_t delta = static_cast<int32_t>(seq - nextPlaySeq_);
+    const bool txRestart = (seq < 4 && nextPlaySeq_ > 16);
+    if (delta < -64 || delta > 64 || txRestart) {
+        resetJitterBuffer();
+        hasRxSeq_ = true;
+        nextPlaySeq_ = seq;
+        highestRxSeq_ = seq;
+    } else if (delta < 0) {
+        return;
+    }
+
+    const bool isTrulyOutOfOrder = static_cast<int32_t>(seq - highestRxSeq_) < 0;
+    if (!isTrulyOutOfOrder)
+        highestRxSeq_ = seq;
+
+    while (static_cast<int32_t>(seq - nextPlaySeq_) >= static_cast<int32_t>(kJitterSlots)) {
+        auto& head = jitterRing_[static_cast<size_t>(nextPlaySeq_) % kJitterSlots];
+        if (head.valid && head.seq == nextPlaySeq_) {
+            head.valid = false;
+            --jitterCount_;
+            decodeAndPush(&head, nextPlaySeq_, scratch, resampled);
+        } else {
+            decodeAndPush(nullptr, nextPlaySeq_, scratch, resampled);
+        }
+        ++nextPlaySeq_;
+    }
+
+    auto& slot = jitterRing_[static_cast<size_t>(seq) % kJitterSlots];
+    if (slot.valid && slot.seq == seq)
+        return;
+
+    if (isTrulyOutOfOrder)
+        reorderedPackets_.fetch_add(1, std::memory_order_relaxed);
+
+    if (payloadLen > slot.payload.size()) return;
+    if (!slot.valid) ++jitterCount_;
+    slot.valid = true;
+    slot.seq = seq;
+    slot.sampleRate = sampleRate;
+    slot.numFrames = numFrames;
+    slot.payloadBytes = static_cast<uint16_t>(payloadLen);
+    slot.codec = codec;
+    slot.channels = channels;
+    std::memcpy(slot.payload.data(), payloadData, payloadLen);
+
+    flushReadyJitter(scratch, resampled, false);
+}
+
 void UdpAudioTransport::run() {
-    std::vector<uint8_t> packet(sizeof(FrameHeader) + kMaxUdpPayload + PacketCipher::kTagBytes, 0);
-    std::vector<float> scratch(2048 * 4, 0.0f);
-    std::vector<float> resampled(2048 * 4, 0.0f);
+    std::vector<uint8_t> packet(sizeof(FrameHeaderV4) + kMaxUdpPayload + PacketCipher::kTagBytes, 0);
+    std::vector<uint8_t> frameBuf(kMaxFramePayload + PacketCipher::kTagBytes, 0);
+    std::vector<float> scratch(2048 * static_cast<size_t>(kMaxChannels), 0.0f);
+    std::vector<float> resampled(2048 * static_cast<size_t>(kMaxChannels), 0.0f);
 
     while (!threadShouldExit() && active_.load(std::memory_order_relaxed)) {
         if (isSender_) {
@@ -1646,42 +1824,49 @@ void UdpAudioTransport::run() {
             pullAudioInterleaved(scratch.data(), framesPerPacket_, settings.channels);
 
             CodecId actualCodec = settings.codec;
-            const size_t maxPlain = cipher_.isEnabled()
-                ? (kMaxUdpPayload - PacketCipher::kTagBytes)
-                : kMaxUdpPayload;
+            const bool useV4 = (settings.channels > 4);
+            const size_t encodeCap = useV4
+                ? kMaxFramePayload
+                : (cipher_.isEnabled() ? (kMaxUdpPayload - PacketCipher::kTagBytes) : kMaxUdpPayload);
+
             size_t encodedBytes = codec_.encode(
                 scratch.data(), framesPerPacket_,
-                packet.data() + sizeof(FrameHeader),
-                maxPlain,
+                frameBuf.data(),
+                encodeCap,
                 actualCodec
             );
 
-            if (encodedBytes > 0) {
-                uint8_t flags = 0;
+            if (encodedBytes > 0 && socket_) {
+                uint8_t baseFlags = 0;
                 if (enableRtpAes67_)
-                    flags |= static_cast<uint8_t>(PacketFlags::Aes67Rtp);
-                if (cipher_.isEnabled()) {
-                    encodedBytes = cipher_.seal(packet.data() + sizeof(FrameHeader), encodedBytes, sequence_);
-                    flags |= static_cast<uint8_t>(PacketFlags::Encrypted);
-                }
+                    baseFlags |= static_cast<uint8_t>(PacketFlags::Aes67Rtp);
 
-                FrameHeader hdr {};
-                hdr.magic = kMagic;
-                hdr.version = kProtocolVersion;
-                hdr.codec = static_cast<uint8_t>(actualCodec);
-                hdr.channels = settings.channels;
-                hdr.flags = flags;
-                hdr.streamId = streamId_.load(std::memory_order_relaxed);
-                hdr.sequence = sequence_++;
-                hdr.timestamp = timestamp_;
-                hdr.sampleRate = settings.sampleRate;
-                hdr.numFrames = static_cast<uint16_t>(framesPerPacket_);
-                hdr.payloadBytes = static_cast<uint16_t>(encodedBytes);
-                timestamp_ += static_cast<uint32_t>(framesPerPacket_);
+                if (!useV4) {
+                    // Protocol v3 (1..4 ch, e.g. PCToOBS — 100% obs-lanbridge compatible)
+                    uint8_t flags = baseFlags;
+                    size_t wirePayload = encodedBytes;
+                    std::memcpy(packet.data() + sizeof(FrameHeader), frameBuf.data(), encodedBytes);
+                    if (cipher_.isEnabled()) {
+                        wirePayload = cipher_.seal(packet.data() + sizeof(FrameHeader), encodedBytes, sequence_);
+                        flags |= static_cast<uint8_t>(PacketFlags::Encrypted);
+                    }
 
-                const int totalBytes = static_cast<int>(sizeof(FrameHeader) + encodedBytes);
-                std::memcpy(packet.data(), &hdr, sizeof(FrameHeader));
-                if (socket_) {
+                    FrameHeader hdr {};
+                    hdr.magic = kMagic;
+                    hdr.version = kProtocolVersion;
+                    hdr.codec = static_cast<uint8_t>(actualCodec);
+                    hdr.channels = settings.channels;
+                    hdr.flags = flags;
+                    hdr.streamId = streamId_.load(std::memory_order_relaxed);
+                    hdr.sequence = sequence_++;
+                    hdr.timestamp = timestamp_;
+                    hdr.sampleRate = settings.sampleRate;
+                    hdr.numFrames = static_cast<uint16_t>(framesPerPacket_);
+                    hdr.payloadBytes = static_cast<uint16_t>(wirePayload);
+                    timestamp_ += static_cast<uint32_t>(framesPerPacket_);
+
+                    const int totalBytes = static_cast<int>(sizeof(FrameHeader) + wirePayload);
+                    std::memcpy(packet.data(), &hdr, sizeof(FrameHeader));
                     const int sent = socket_->write(activeHost_, activePort_, packet.data(), totalBytes);
                     if (sent > 0) {
                         packetsTransferred_.fetch_add(1, std::memory_order_relaxed);
@@ -1694,6 +1879,69 @@ void UdpAudioTransport::run() {
                         lastSocketError_.store(errno, std::memory_order_relaxed);
 #endif
                     }
+                } else {
+                    // Protocol v4 (phase-locked chunked multi-channel frame, e.g. 18ch XR18 MixToPC)
+                    const uint32_t frameSeq = sequence_++;
+                    const uint32_t frameTs = timestamp_;
+                    timestamp_ += static_cast<uint32_t>(framesPerPacket_);
+
+                    const size_t chunkStride = cipher_.isEnabled()
+                        ? (kMaxChunkPayload - PacketCipher::kTagBytes)
+                        : kMaxChunkPayload;
+                    const size_t chunkCount = (encodedBytes + chunkStride - 1) / chunkStride;
+                    if (chunkCount == 0 || chunkCount > kMaxChunksPerFrame) continue;
+
+                    uint64_t frameBytesSent = 0;
+                    bool allOk = true;
+                    uint8_t flags = baseFlags | (cipher_.isEnabled() ? static_cast<uint8_t>(PacketFlags::Encrypted) : 0);
+
+                    for (size_t ci = 0; ci < chunkCount; ++ci) {
+                        const size_t offset = ci * chunkStride;
+                        const size_t plainLen = (std::min)(chunkStride, encodedBytes - offset);
+                        std::memcpy(packet.data() + sizeof(FrameHeaderV4), frameBuf.data() + offset, plainLen);
+
+                        size_t wirePayload = plainLen;
+                        if (cipher_.isEnabled()) {
+                            wirePayload = cipher_.seal(packet.data() + sizeof(FrameHeaderV4), plainLen,
+                                                       frameSeq * 64u + static_cast<uint32_t>(ci));
+                        }
+
+                        FrameHeaderV4 hdr {};
+                        hdr.magic = kMagic;
+                        hdr.version = kProtocolVersionV4;
+                        hdr.codec = static_cast<uint8_t>(actualCodec);
+                        hdr.channels = settings.channels;
+                        hdr.flags = flags;
+                        hdr.streamId = streamId_.load(std::memory_order_relaxed);
+                        hdr.sequence = frameSeq;
+                        hdr.timestamp = frameTs;
+                        hdr.sampleRate = settings.sampleRate;
+                        hdr.numFrames = static_cast<uint16_t>(framesPerPacket_);
+                        hdr.payloadBytes = static_cast<uint16_t>(wirePayload);
+                        hdr.chunkIndex = static_cast<uint8_t>(ci);
+                        hdr.chunkCount = static_cast<uint8_t>(chunkCount);
+                        hdr.totalPayloadBytes = static_cast<uint16_t>(encodedBytes);
+
+                        const int totalBytes = static_cast<int>(sizeof(FrameHeaderV4) + wirePayload);
+                        std::memcpy(packet.data(), &hdr, sizeof(FrameHeaderV4));
+                        const int sent = socket_->write(activeHost_, activePort_, packet.data(), totalBytes);
+                        if (sent > 0) {
+                            frameBytesSent += static_cast<uint64_t>(sent);
+                        } else {
+                            allOk = false;
+                            sendErrors_.fetch_add(1, std::memory_order_relaxed);
+#if defined(_WIN32)
+                            lastSocketError_.store(WSAGetLastError(), std::memory_order_relaxed);
+#else
+                            lastSocketError_.store(errno, std::memory_order_relaxed);
+#endif
+                        }
+                    }
+
+                    if (frameBytesSent > 0)
+                        bytesTransferred_.fetch_add(frameBytesSent, std::memory_order_relaxed);
+                    if (allOk)
+                        packetsTransferred_.fetch_add(1, std::memory_order_relaxed);
                 }
             }
         } else {
@@ -1705,118 +1953,134 @@ void UdpAudioTransport::run() {
             const int received = socket_->read(packet.data(), static_cast<int>(packet.size()), false);
             if (received < static_cast<int>(sizeof(FrameHeader))) continue;
 
-            FrameHeader hdr {};
-            std::memcpy(&hdr, packet.data(), sizeof(FrameHeader));
-            if (!isHeaderValid(hdr)) continue;
-            if (static_cast<size_t>(received) < sizeof(FrameHeader) + hdr.payloadBytes) continue;
+            uint32_t magic = 0;
+            std::memcpy(&magic, packet.data(), sizeof(magic));
+            if (magic != kMagic) continue;
+            const uint8_t ver = packet[4];
 
-            // Filter incoming audio strictly by Stream Name ID (0 = wildcard: accept any)
-            const uint32_t expectedId = streamId_.load(std::memory_order_relaxed);
-            if (expectedId != 0 && hdr.streamId != expectedId) {
-                ignoredPackets_.fetch_add(1, std::memory_order_relaxed);
-                continue;
-            }
+            if (ver == kProtocolVersion) {
+                FrameHeader hdr {};
+                std::memcpy(&hdr, packet.data(), sizeof(FrameHeader));
+                if (!isHeaderValid(hdr)) continue;
+                if (static_cast<size_t>(received) < sizeof(FrameHeader) + hdr.payloadBytes) continue;
 
-            size_t payloadLen = hdr.payloadBytes;
-            const bool pktEncrypted = (hdr.flags & static_cast<uint8_t>(PacketFlags::Encrypted)) != 0;
-            if (pktEncrypted != cipher_.isEnabled()) {
-                authFailedPackets_.fetch_add(1, std::memory_order_relaxed);
-                continue;
-            }
-            if (pktEncrypted) {
-                if (!cipher_.open(packet.data() + sizeof(FrameHeader), hdr.payloadBytes, hdr.sequence, payloadLen)) {
+                const uint32_t expectedId = streamId_.load(std::memory_order_relaxed);
+                if (expectedId != 0 && hdr.streamId != expectedId) {
+                    ignoredPackets_.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+
+                size_t payloadLen = hdr.payloadBytes;
+                const bool pktEncrypted = (hdr.flags & static_cast<uint8_t>(PacketFlags::Encrypted)) != 0;
+                if (pktEncrypted != cipher_.isEnabled()) {
                     authFailedPackets_.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
-            }
-
-            packetsTransferred_.fetch_add(1, std::memory_order_relaxed);
-            bytesTransferred_.fetch_add(static_cast<uint64_t>(received), std::memory_order_relaxed);
-
-            // Fast path when jitter == 0: play immediately, suppress duplicates (resync on TX restart)
-            if (jitterPackets_ == 0) {
-                if (hasRxSeq_) {
-                    const int32_t diff = static_cast<int32_t>(hdr.sequence - nextPlaySeq_);
-                    const bool txRestart = (hdr.sequence < 4 && nextPlaySeq_ > 16);
-                    if (diff < 0 && diff > -64 && !txRestart) continue; // late or duplicate
-                    if (diff > 0 && diff < 64) {
-                        droppedPackets_.fetch_add(static_cast<uint64_t>(diff), std::memory_order_relaxed);
+                if (pktEncrypted) {
+                    if (!cipher_.open(packet.data() + sizeof(FrameHeader), hdr.payloadBytes, hdr.sequence, payloadLen)) {
+                        authFailedPackets_.fetch_add(1, std::memory_order_relaxed);
+                        continue;
                     }
                 }
-                hasRxSeq_ = true;
-                nextPlaySeq_ = hdr.sequence + 1;
 
-                JitterSlot direct {};
-                if (payloadLen > direct.payload.size()) continue;
-                direct.valid = true;
-                direct.seq = hdr.sequence;
-                direct.sampleRate = hdr.sampleRate;
-                direct.numFrames = hdr.numFrames;
-                direct.payloadBytes = static_cast<uint16_t>(payloadLen);
-                direct.codec = hdr.codec;
-                direct.channels = hdr.channels;
-                std::memcpy(direct.payload.data(), packet.data() + sizeof(FrameHeader), payloadLen);
-                decodeAndPush(&direct, hdr.sequence, scratch, resampled);
-                continue;
-            }
+                bytesTransferred_.fetch_add(static_cast<uint64_t>(received), std::memory_order_relaxed);
+                activeProtocolVersion_.store(kProtocolVersion, std::memory_order_relaxed);
+                submitCompleteFrame(hdr.sequence, hdr.sampleRate, hdr.numFrames,
+                                    hdr.codec, hdr.channels,
+                                    packet.data() + sizeof(FrameHeader), payloadLen,
+                                    scratch, resampled);
+            } else if (ver == kProtocolVersionV4) {
+                if (received < static_cast<int>(sizeof(FrameHeaderV4))) continue;
+                FrameHeaderV4 hdr {};
+                std::memcpy(&hdr, packet.data(), sizeof(FrameHeaderV4));
+                if (!isHeaderValidV4(hdr)) continue;
+                if (static_cast<size_t>(received) < sizeof(FrameHeaderV4) + hdr.payloadBytes) continue;
 
-            if (!hasRxSeq_) {
-                hasRxSeq_ = true;
-                nextPlaySeq_ = hdr.sequence;
-                highestRxSeq_ = hdr.sequence;
-                jitterPrimed_ = false;
-                jitterCount_ = 0;
-            }
-
-            const int32_t delta = static_cast<int32_t>(hdr.sequence - nextPlaySeq_);
-            const bool txRestart = (hdr.sequence < 4 && nextPlaySeq_ > 16);
-            // Resync cleanly on sender restart or massive jump
-            if (delta < -64 || delta > 64 || txRestart) {
-                resetJitterBuffer();
-                hasRxSeq_ = true;
-                nextPlaySeq_ = hdr.sequence;
-                highestRxSeq_ = hdr.sequence;
-            } else if (delta < 0) {
-                // Late or duplicate packet (already played or superseded)
-                continue;
-            }
-
-            const bool isTrulyOutOfOrder = static_cast<int32_t>(hdr.sequence - highestRxSeq_) < 0;
-            if (!isTrulyOutOfOrder)
-                highestRxSeq_ = hdr.sequence;
-
-            // If packet arrives beyond the jitter ring horizon, advance playout to make room
-            while (static_cast<int32_t>(hdr.sequence - nextPlaySeq_) >= static_cast<int32_t>(kJitterSlots)) {
-                auto& head = jitterRing_[static_cast<size_t>(nextPlaySeq_) % kJitterSlots];
-                if (head.valid && head.seq == nextPlaySeq_) {
-                    head.valid = false;
-                    --jitterCount_;
-                    decodeAndPush(&head, nextPlaySeq_, scratch, resampled);
-                } else {
-                    decodeAndPush(nullptr, nextPlaySeq_, scratch, resampled);
+                const uint32_t expectedId = streamId_.load(std::memory_order_relaxed);
+                if (expectedId != 0 && hdr.streamId != expectedId) {
+                    ignoredPackets_.fetch_add(1, std::memory_order_relaxed);
+                    continue;
                 }
-                ++nextPlaySeq_;
+
+                size_t plainLen = hdr.payloadBytes;
+                const bool pktEncrypted = (hdr.flags & static_cast<uint8_t>(PacketFlags::Encrypted)) != 0;
+                if (pktEncrypted != cipher_.isEnabled()) {
+                    authFailedPackets_.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                if (pktEncrypted) {
+                    if (!cipher_.open(packet.data() + sizeof(FrameHeaderV4), hdr.payloadBytes,
+                                      hdr.sequence * 64u + static_cast<uint32_t>(hdr.chunkIndex), plainLen)) {
+                        authFailedPackets_.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                }
+
+                bytesTransferred_.fetch_add(static_cast<uint64_t>(received), std::memory_order_relaxed);
+                activeProtocolVersion_.store(kProtocolVersionV4, std::memory_order_relaxed);
+
+                const size_t chunkStride = pktEncrypted
+                    ? (kMaxChunkPayload - PacketCipher::kTagBytes)
+                    : kMaxChunkPayload;
+                const size_t offset = static_cast<size_t>(hdr.chunkIndex) * chunkStride;
+                if (offset + plainLen > hdr.totalPayloadBytes || hdr.totalPayloadBytes > kMaxFramePayload)
+                    continue;
+
+                // Single-chunk fast path
+                if (hdr.chunkCount == 1) {
+                    submitCompleteFrame(hdr.sequence, hdr.sampleRate, hdr.numFrames,
+                                        hdr.codec, hdr.channels,
+                                        packet.data() + sizeof(FrameHeaderV4), plainLen,
+                                        scratch, resampled);
+                    continue;
+                }
+
+                // Find existing reassembly slot, an empty slot, or evict oldest
+                ReassemblySlot* target = nullptr;
+                ReassemblySlot* freeSlot = nullptr;
+                ReassemblySlot* oldestSlot = &reassembly_[0];
+                for (auto& r : reassembly_) {
+                    if (r.inUse && r.seq == hdr.sequence) { target = &r; break; }
+                    if (!r.inUse && freeSlot == nullptr) freeSlot = &r;
+                    if (r.inUse && oldestSlot->inUse && static_cast<int32_t>(r.seq - oldestSlot->seq) < 0)
+                        oldestSlot = &r;
+                }
+
+                if (target == nullptr) {
+                    target = (freeSlot != nullptr) ? freeSlot : oldestSlot;
+                    target->inUse = true;
+                    target->seq = hdr.sequence;
+                    target->sampleRate = hdr.sampleRate;
+                    target->numFrames = hdr.numFrames;
+                    target->totalPayloadBytes = hdr.totalPayloadBytes;
+                    target->codec = hdr.codec;
+                    target->channels = hdr.channels;
+                    target->chunkCount = hdr.chunkCount;
+                    target->receivedMask = 0;
+                } else if (target->chunkCount != hdr.chunkCount || target->totalPayloadBytes != hdr.totalPayloadBytes) {
+                    target->sampleRate = hdr.sampleRate;
+                    target->numFrames = hdr.numFrames;
+                    target->totalPayloadBytes = hdr.totalPayloadBytes;
+                    target->codec = hdr.codec;
+                    target->channels = hdr.channels;
+                    target->chunkCount = hdr.chunkCount;
+                    target->receivedMask = 0;
+                }
+
+                std::memcpy(target->data.data() + offset, packet.data() + sizeof(FrameHeaderV4), plainLen);
+                target->receivedMask |= (1ULL << hdr.chunkIndex);
+
+                const uint64_t fullMask = (hdr.chunkCount >= 64)
+                    ? ~0ULL
+                    : ((1ULL << hdr.chunkCount) - 1ULL);
+                if (target->receivedMask == fullMask) {
+                    target->inUse = false;
+                    submitCompleteFrame(target->seq, target->sampleRate, target->numFrames,
+                                        target->codec, target->channels,
+                                        target->data.data(), target->totalPayloadBytes,
+                                        scratch, resampled);
+                }
             }
-
-            auto& slot = jitterRing_[static_cast<size_t>(hdr.sequence) % kJitterSlots];
-            if (slot.valid && slot.seq == hdr.sequence)
-                continue; // duplicate packet
-
-            if (isTrulyOutOfOrder)
-                reorderedPackets_.fetch_add(1, std::memory_order_relaxed);
-
-            if (payloadLen > slot.payload.size()) continue;
-            if (!slot.valid) ++jitterCount_;
-            slot.valid = true;
-            slot.seq = hdr.sequence;
-            slot.sampleRate = hdr.sampleRate;
-            slot.numFrames = hdr.numFrames;
-            slot.payloadBytes = static_cast<uint16_t>(payloadLen);
-            slot.codec = hdr.codec;
-            slot.channels = hdr.channels;
-            std::memcpy(slot.payload.data(), packet.data() + sizeof(FrameHeader), payloadLen);
-
-            flushReadyJitter(scratch, resampled, false);
         }
     }
 }
@@ -2226,10 +2490,228 @@ void SystemAudioCapture::run() {
 } // namespace lanbridge
 `;
 
+  const multiChannelCaptureHeader = `#pragma once
+#include <juce_audio_devices/juce_audio_devices.h>
+#include <atomic>
+#include <functional>
+#include <mutex>
+#include <vector>
+
+namespace lanbridge {
+
+// Direct multi-channel audio input capture (e.g. Behringer X AIR XR18 18-in USB interface)
+// for the Standalone desktop app without requiring a DAW.
+// Uses CoreAudio natively on macOS, ALSA/JACK on Linux, and ASIO on Windows
+// (when built with -DENABLE_ASIO=ON -DASIO_SDK_DIR=...).
+class MultiChannelCapture : private juce::AudioIODeviceCallback {
+public:
+    using AudioCallback = std::function<void(const float* interleaved, int numFrames, int numChannels)>;
+
+    MultiChannelCapture();
+    ~MultiChannelCapture() override;
+
+    juce::AudioDeviceManager& getDeviceManager() noexcept { return deviceManager_; }
+
+    // Ensures the device manager is initialized once (does not touch any active audio host device).
+    void ensureInitialised();
+
+    // Starts streaming up to desiredChannels active input channels from the selected device.
+    // Returns false and sets getLastError() if no input device / channels are available.
+    bool start(AudioCallback callback, int desiredChannels, uint32_t& outSampleRate, int& outActiveChannels);
+    void stop();
+
+    bool isRunning() const noexcept { return running_.load(std::memory_order_relaxed); }
+    uint32_t getSampleRate() const noexcept { return sampleRate_.load(std::memory_order_relaxed); }
+    int getChannels() const noexcept { return activeChannels_.load(std::memory_order_relaxed); }
+    juce::String getDeviceName() const;
+    juce::String getLastError() const;
+
+    static bool hasAsioCompiled() noexcept {
+#if defined(JUCE_ASIO) && JUCE_ASIO
+        return true;
+#else
+        return false;
+#endif
+    }
+
+private:
+    void audioDeviceIOCallbackWithContext(const float* const* inputChannelData,
+                                          int numInputChannels,
+                                          float* const* outputChannelData,
+                                          int numOutputChannels,
+                                          int numSamples,
+                                          const juce::AudioIODeviceCallbackContext& context) override;
+    void audioDeviceAboutToStart(juce::AudioIODevice* device) override;
+    void audioDeviceStopped() override;
+
+    juce::AudioDeviceManager deviceManager_;
+    bool initialised_ = false;
+    AudioCallback callback_;
+    int desiredChannels_ = 18;
+    std::vector<float> scratch_;
+
+    std::atomic<bool> running_ { false };
+    std::atomic<uint32_t> sampleRate_ { 48000 };
+    std::atomic<int> activeChannels_ { 0 };
+    mutable std::mutex errorMutex_;
+    juce::String lastError_;
+};
+
+} // namespace lanbridge
+`;
+
+  const multiChannelCaptureCpp = `#include "MultiChannelCapture.h"
+#include "../Net/LanProtocol.h"
+#include <algorithm>
+#include <cstring>
+
+namespace lanbridge {
+
+MultiChannelCapture::MultiChannelCapture() = default;
+
+MultiChannelCapture::~MultiChannelCapture() {
+    stop();
+}
+
+void MultiChannelCapture::ensureInitialised() {
+    if (initialised_) return;
+    // Open up to 32 input channels and 0 output channels so we never fight the
+    // Standalone window's output device or create feedback loops.
+    const auto err = deviceManager_.initialiseWithDefaultDevices(static_cast<int>(kMaxChannels), 0);
+    if (err.isNotEmpty()) {
+        std::lock_guard<std::mutex> lock(errorMutex_);
+        lastError_ = err;
+    }
+    initialised_ = true;
+}
+
+juce::String MultiChannelCapture::getDeviceName() const {
+    if (auto* dev = deviceManager_.getCurrentAudioDevice())
+        return dev->getName();
+    return {};
+}
+
+juce::String MultiChannelCapture::getLastError() const {
+    std::lock_guard<std::mutex> lock(errorMutex_);
+    return lastError_;
+}
+
+bool MultiChannelCapture::start(AudioCallback callback, int desiredChannels,
+                                uint32_t& outSampleRate, int& outActiveChannels) {
+    stop();
+    ensureInitialised();
+
+    auto* dev = deviceManager_.getCurrentAudioDevice();
+    if (dev == nullptr) {
+        std::lock_guard<std::mutex> lock(errorMutex_);
+        lastError_ = juce::String::fromUTF8("Аудіопристрій входу не обрано. Натисніть «Входи XR18...».");
+        return false;
+    }
+
+    const int devInputs = dev->getInputChannelNames().size();
+    if (devInputs <= 0) {
+        std::lock_guard<std::mutex> lock(errorMutex_);
+        lastError_ = juce::String::fromUTF8("Обраний пристрій не має вхідних каналів: ") + dev->getName();
+        return false;
+    }
+
+    // Enable the first min(desiredChannels, devInputs) channels on the device if fewer are active
+    const int targetCh = (std::max)(1, (std::min)(static_cast<int>(kMaxChannels), (std::min)(desiredChannels, devInputs)));
+    auto setup = deviceManager_.getAudioDeviceSetup();
+    int currentActiveCount = setup.inputChannels.countNumberOfSetBits();
+    if (currentActiveCount < targetCh) {
+        setup.useDefaultInputChannels = false;
+        setup.inputChannels.clear();
+        setup.inputChannels.setRange(0, targetCh, true);
+        const auto err = deviceManager_.setAudioDeviceSetup(setup, true);
+        if (err.isNotEmpty()) {
+            std::lock_guard<std::mutex> lock(errorMutex_);
+            lastError_ = err;
+        }
+        dev = deviceManager_.getCurrentAudioDevice();
+        if (dev == nullptr) return false;
+    }
+
+    const double sr = dev->getCurrentSampleRate();
+    outSampleRate = static_cast<uint32_t>((std::max)(8000.0, sr));
+    outActiveChannels = (std::max)(1, (std::min)(targetCh, dev->getActiveInputChannels().countNumberOfSetBits()));
+
+    desiredChannels_ = outActiveChannels;
+    sampleRate_.store(outSampleRate, std::memory_order_relaxed);
+    activeChannels_.store(outActiveChannels, std::memory_order_relaxed);
+    scratch_.assign(static_cast<size_t>((std::max)(2048, dev->getCurrentBufferSizeSamples()) * outActiveChannels), 0.0f);
+
+    {
+        std::lock_guard<std::mutex> lock(errorMutex_);
+        lastError_.clear();
+    }
+
+    callback_ = std::move(callback);
+    running_.store(true, std::memory_order_release);
+    deviceManager_.addAudioCallback(this);
+    return true;
+}
+
+void MultiChannelCapture::stop() {
+    running_.store(false, std::memory_order_release);
+    if (initialised_)
+        deviceManager_.removeAudioCallback(this);
+    callback_ = nullptr;
+    activeChannels_.store(0, std::memory_order_relaxed);
+}
+
+void MultiChannelCapture::audioDeviceAboutToStart(juce::AudioIODevice* device) {
+    if (device == nullptr) return;
+    const int buf = (std::max)(2048, device->getCurrentBufferSizeSamples());
+    const int ch = (std::max)(1, desiredChannels_);
+    if (scratch_.size() < static_cast<size_t>(buf * ch))
+        scratch_.assign(static_cast<size_t>(buf * ch), 0.0f);
+    sampleRate_.store(static_cast<uint32_t>((std::max)(8000.0, device->getCurrentSampleRate())), std::memory_order_relaxed);
+}
+
+void MultiChannelCapture::audioDeviceStopped() {}
+
+void MultiChannelCapture::audioDeviceIOCallbackWithContext(
+    const float* const* inputChannelData,
+    int numInputChannels,
+    float* const* outputChannelData,
+    int numOutputChannels,
+    int numSamples,
+    const juce::AudioIODeviceCallbackContext&) {
+    // Always silence any unused output buffers
+    for (int ch = 0; ch < numOutputChannels; ++ch) {
+        if (outputChannelData[ch] != nullptr)
+            std::memset(outputChannelData[ch], 0, static_cast<size_t>(numSamples) * sizeof(float));
+    }
+
+    if (!running_.load(std::memory_order_acquire) || !callback_ || numSamples <= 0 || numInputChannels <= 0)
+        return;
+
+    const int chCount = (std::max)(1, (std::min)(desiredChannels_, static_cast<int>(kMaxChannels)));
+    const size_t needed = static_cast<size_t>(numSamples * chCount);
+    if (scratch_.size() < needed)
+        return;
+
+    for (int s = 0; s < numSamples; ++s) {
+        for (int c = 0; c < chCount; ++c) {
+            const float sample = (c < numInputChannels && inputChannelData[c] != nullptr)
+                ? inputChannelData[c][s]
+                : 0.0f;
+            scratch_[static_cast<size_t>(s * chCount + c)] = sample;
+        }
+    }
+
+    callback_(scratch_.data(), numSamples, chCount);
+}
+
+} // namespace lanbridge
+`;
+
   const processorHeader = `#pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "Net/UdpAudioTransport.h"
 #include "Audio/SystemAudioCapture.h"
+#include "Audio/MultiChannelCapture.h"
 #include <array>
 #include <atomic>
 #include <mutex>
@@ -2244,6 +2726,8 @@ struct ${targetName}Metrics {
     float wireKbps = 0.0f;
     float packetsPerSec = 0.0f;
     int bytesPerPacket = 0;
+    int chunksPerFrame = 1;
+    bool isChunkedV4 = false;
     bool mtuSafe = true;
     int activeChannels = 2;
     int requestedChannels = 2;
@@ -2289,6 +2773,11 @@ public:
     bool isSystemAudioSupported() const noexcept { return lanbridge::SystemAudioCapture::isSupported(); }
     bool isSystemAudioActive() const noexcept { return systemCaptureStreaming_.load(std::memory_order_relaxed); }
     juce::String getSystemAudioError() const { return systemCapture_.getLastError(); }
+    bool isMultiCaptureActive() const noexcept { return multiCaptureStreaming_.load(std::memory_order_relaxed); }
+    juce::String getMultiCaptureDeviceName() const { return multiCapture_.getDeviceName(); }
+    juce::String getMultiCaptureError() const { return multiCapture_.getLastError(); }
+    juce::AudioDeviceManager& getMultiCaptureManager() noexcept { multiCapture_.ensureInitialised(); return multiCapture_.getDeviceManager(); }
+    static bool hasAsioCompiled() noexcept { return lanbridge::MultiChannelCapture::hasAsioCompiled(); }
 
     juce::String getTargetHost() const;
     int getTargetPort() const;
@@ -2326,8 +2815,11 @@ private:
     std::atomic<int> currentChannels_ { 2 };
     std::atomic<bool> wantRunning_ { true };
     std::atomic<bool> systemCaptureStreaming_ { false };
+    std::atomic<bool> multiCaptureStreaming_ { false };
     lanbridge::SystemAudioCapture systemCapture_;
+    lanbridge::MultiChannelCapture multiCapture_;
     std::vector<float> sysAudioScratch_;
+    std::vector<float> multiScratch_;
     std::vector<float> interleavedScratch_;
     double testPhase_ = 0.0;
     std::array<double, 4> chordPhases_ { 0.0, 0.0, 0.0, 0.0 };
@@ -2345,6 +2837,7 @@ private:
 namespace {
 constexpr double kTwoPi = 6.28318530717958647692;
 constexpr double kChordFreqs[4] = { 261.63, 329.63, 392.00, 493.88 }; // Cmaj7
+constexpr int kChannelTable[7] = { 1, 2, 4, 8, 18, 24, 32 };
 }
 
 ${targetName}AudioProcessor::${targetName}AudioProcessor()
@@ -2360,7 +2853,9 @@ ${targetName}AudioProcessor::${targetName}AudioProcessor()
 
 ${targetName}AudioProcessor::~${targetName}AudioProcessor() {
     systemCaptureStreaming_.store(false, std::memory_order_release);
+    multiCaptureStreaming_.store(false, std::memory_order_release);
     systemCapture_.stop();
+    multiCapture_.stop();
     transport.stopTransport();
 }
 
@@ -2377,7 +2872,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout ${targetName}AudioProcessor:
     p.push_back(std::make_unique<juce::AudioParameterChoice>("jitter", "Jitter Packets",
         juce::StringArray { "0", "1", "2", "3", "4", "6", "8", "12" }, 3));
     p.push_back(std::make_unique<juce::AudioParameterChoice>("channels", "Channels",
-        juce::StringArray { "1 ch", "2 ch", "4 ch" }, 1));
+        juce::StringArray { "1 ch", "2 ch", "4 ch", "8 ch", "18 ch (XR18)", "24 ch", "32 ch" }, 1));
     p.push_back(std::make_unique<juce::AudioParameterInt>("bitrate", "Opus Bitrate (kbps)",
         32, 512, 128));
     p.push_back(std::make_unique<juce::AudioParameterInt>("flacLevel", "FLAC Level",
@@ -2392,6 +2887,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout ${targetName}AudioProcessor:
     p.push_back(std::make_unique<juce::AudioParameterBool>("dscp", "DSCP QoS", true));
     p.push_back(std::make_unique<juce::AudioParameterBool>("discovery", "LAN Discovery", true));
     p.push_back(std::make_unique<juce::AudioParameterBool>("systemAudio", "PC System Audio Loopback", false));
+    p.push_back(std::make_unique<juce::AudioParameterBool>("multiCapture", "Direct 18ch XR18 Capture", false));
     return { p.begin(), p.end() };
 }
 
@@ -2408,9 +2904,8 @@ int ${targetName}AudioProcessor::getSelectedJitterPackets() const {
 }
 
 int ${targetName}AudioProcessor::getSelectedChannels() const {
-    static constexpr int kCh[] = { 1, 2, 4 };
-    const int idx = juce::jlimit(0, 2, static_cast<int>(apvts.getRawParameterValue("channels")->load()));
-    return kCh[idx];
+    const int idx = juce::jlimit(0, 6, static_cast<int>(apvts.getRawParameterValue("channels")->load()));
+    return kChannelTable[idx];
 }
 
 int ${targetName}AudioProcessor::getSelectedTransportMode() const {
@@ -2438,12 +2933,16 @@ juce::String ${targetName}AudioProcessor::getPskKey() const {
 }
 
 double ${targetName}AudioProcessor::getCurrentSampleRate() const noexcept {
+    if (multiCaptureStreaming_.load(std::memory_order_relaxed))
+        return static_cast<double>(multiCapture_.getSampleRate());
     if (systemCaptureStreaming_.load(std::memory_order_relaxed))
         return static_cast<double>(systemCapture_.getSampleRate());
     return currentSampleRate_.load(std::memory_order_relaxed);
 }
 
 int ${targetName}AudioProcessor::getHostChannels() const noexcept {
+    if (multiCaptureStreaming_.load(std::memory_order_relaxed))
+        return multiCapture_.getChannels();
     if (systemCaptureStreaming_.load(std::memory_order_relaxed))
         return systemCapture_.getChannels();
     return currentChannels_.load(std::memory_order_relaxed);
@@ -2460,18 +2959,18 @@ ${targetName}Metrics ${targetName}AudioProcessor::getStreamMetrics() const {
     const bool fec = apvts.getRawParameterValue("fec")->load() > 0.5f;
     const bool asrc = apvts.getRawParameterValue("asrc")->load() > 0.5f;
 
-    m.requestedChannels = systemCaptureStreaming_.load(std::memory_order_relaxed)
-        ? systemCapture_.getChannels()
-        : getSelectedChannels();
+    m.requestedChannels = multiCaptureStreaming_.load(std::memory_order_relaxed)
+        ? multiCapture_.getChannels()
+        : (systemCaptureStreaming_.load(std::memory_order_relaxed)
+            ? systemCapture_.getChannels()
+            : getSelectedChannels());
     m.activeChannels = juce::jlimit(1, juce::jmax(1, getHostChannels()), m.requestedChannels);
 
     m.bufferMs = static_cast<float>((buf / sr) * 1000.0);
-    m.codecMs = codecIdx == 3 ? 2.5f : 0.0f;
+    m.codecMs = (codecIdx == 3 && m.activeChannels <= 2) ? 2.5f : 0.0f;
     m.networkMs = transportIdx == 1 ? 0.35f : 0.45f;
     m.jitterMs = m.bufferMs * static_cast<float>(jit);
     m.totalMs = m.bufferMs + m.codecMs + m.networkMs + m.jitterMs;
-
-    m.packetsPerSec = static_cast<float>(sr / static_cast<double>(buf));
 
     const bool opusSupportedRate = (std::abs(sr - 8000.0) < 50.0)
                                 || (std::abs(sr - 12000.0) < 50.0)
@@ -2482,6 +2981,35 @@ ${targetName}Metrics ${targetName}AudioProcessor::getStreamMetrics() const {
     const int effectiveCodecIdx = opusWillFallback ? 0 : codecIdx;
 
     const bool enc = transport.isEncryptionEnabled() || getPskKey().isNotEmpty();
+
+    if (m.activeChannels > 4) {
+        // Protocol v4 chunked phase-locked stream (e.g. 18ch XR18 MixToPC)
+        m.isChunkedV4 = true;
+        const int bytesPerSampleFrame = (effectiveCodecIdx == 1 ? 2 : (effectiveCodecIdx == 5 ? 1 : 3)) * m.activeChannels;
+        const int maxSafeFrames = juce::jlimit(32, 512, static_cast<int>(lanbridge::kMaxFramePayload) / juce::jmax(1, bytesPerSampleFrame));
+        const int effFrames = juce::jmin(buf, maxSafeFrames);
+        int payloadBytes = effFrames * bytesPerSampleFrame;
+        if (effectiveCodecIdx == 4) {
+            payloadBytes = m.activeChannels * 4 + (((effFrames - 1) * m.activeChannels + 1) >> 1);
+        }
+
+        const int chunkStride = enc ? (lanbridge::kMaxChunkPayload - lanbridge::PacketCipher::kTagBytes)
+                                    : lanbridge::kMaxChunkPayload;
+        const int chunks = (std::max)(1, (payloadBytes + chunkStride - 1) / chunkStride);
+        const int chunkWireOverhead = (32 + 28) + (enc ? 16 : 0); // v4 hdr + IP/UDP (+ optional tag)
+        const int maxSingleChunkPayload = (std::min)(chunkStride, payloadBytes);
+        const int totalFrameWireBytes = payloadBytes + chunks * chunkWireOverhead;
+
+        m.chunksPerFrame = chunks;
+        m.packetsPerSec = static_cast<float>(sr / static_cast<double>(effFrames));
+        m.bytesPerPacket = maxSingleChunkPayload + chunkWireOverhead;
+        m.wireKbps = static_cast<float>((totalFrameWireBytes * 8.0 * m.packetsPerSec) / 1000.0);
+        m.mtuSafe = m.bytesPerPacket <= 1472;
+        m.opusRateWarning = (codecIdx == 3);
+        m.asrcOff = !asrc;
+        return m;
+    }
+
     const int headerBytes = (transportIdx == 2 ? 56 : 52) + (enc ? 16 : 0);
     const int maxPlain = enc ? 1420 : 1436;
 
@@ -2501,7 +3029,6 @@ ${targetName}Metrics ${targetName}AudioProcessor::getStreamMetrics() const {
 
     int payloadBytes = 0;
     if (effectiveCodecIdx == 0 || effectiveCodecIdx == 2) {
-        // Both PCM24 and FLAC (and Opus fallback) emit lossless 24-bit PCM on the wire
         payloadBytes = effFrames * m.activeChannels * 3;
     } else if (effectiveCodecIdx == 1) {
         payloadBytes = effFrames * m.activeChannels * 2;
@@ -2575,7 +3102,7 @@ lanbridge::TransportConfig ${targetName}AudioProcessor::buildTransportConfig() c
     const int hostCh = juce::jmax(1, currentChannels_.load(std::memory_order_relaxed));
     cfg.codec.codec = static_cast<lanbridge::CodecId>(codecIdx);
     cfg.codec.sampleRate = static_cast<uint32_t>(currentSampleRate_.load(std::memory_order_relaxed));
-    cfg.codec.channels = static_cast<uint8_t>(juce::jlimit(1, juce::jmin(4, hostCh), reqCh));
+    cfg.codec.channels = static_cast<uint8_t>(juce::jlimit(1, juce::jmin(static_cast<int>(lanbridge::kMaxChannels), hostCh), reqCh));
     cfg.codec.opusBitrateBps = static_cast<int>(apvts.getRawParameterValue("bitrate")->load()) * 1000;
     cfg.codec.flacCompressionLevel = juce::jlimit(0, 5, static_cast<int>(apvts.getRawParameterValue("flacLevel")->load()));
     cfg.codec.enableFec = apvts.getRawParameterValue("fec")->load() > 0.5f;
@@ -2629,7 +3156,7 @@ void ${targetName}AudioProcessor::applyPreset(int presetIndex, bool restartIfRun
     };
 
     switch (presetIndex) {
-        case 0: // Wired 1 Gbps (PCM24, 64 smp, jitter 1, multicast)
+        case 0: // Wired 1 Gbps Stereo (PCToOBS — v3 OBS-compatible)
             setChoice("codec", 0);
             setChoice("buffer", 1);
             setChoice("jitter", 1);
@@ -2638,6 +3165,7 @@ void ${targetName}AudioProcessor::applyPreset(int presetIndex, bool restartIfRun
             setBool("fec", false);
             setBool("asrc", true);
             setBool("dscp", true);
+            setBool("multiCapture", false);
             break;
         case 1: // Wi-Fi Rescue (ADPCM 4:1, 512 smp, jitter 6, Unicast)
             setChoice("codec", 4);
@@ -2648,8 +3176,9 @@ void ${targetName}AudioProcessor::applyPreset(int presetIndex, bool restartIfRun
             setBool("fec", false);
             setBool("asrc", true);
             setBool("dscp", true);
+            setBool("multiCapture", false);
             break;
-        case 2: // Opus 128 kbps @ 48 kHz (Opus, 256->240 smp, jitter 4, Unicast)
+        case 2: // Opus 128 kbps @ 48 kHz (Unicast)
             setChoice("codec", 3);
             setInt("bitrate", 128);
             setChoice("buffer", 3);
@@ -2659,16 +3188,20 @@ void ${targetName}AudioProcessor::applyPreset(int presetIndex, bool restartIfRun
             setBool("fec", true);
             setBool("asrc", true);
             setBool("dscp", true);
+            setBool("multiCapture", false);
             break;
-        case 3: // 4-Channel Studio (PCM16, 128 smp, jitter 2, 4ch, Multicast)
-            setChoice("codec", 1);
+        case 3: // XR18 18-Channel Phase-Locked (MixToPC — v4 chunked over 1 Gbps LAN)
+            setChoice("codec", 0);
             setChoice("buffer", 2);
             setChoice("jitter", 2);
-            setChoice("channels", 2);
+            setChoice("channels", 4); // 18 ch (XR18)
             setChoice("transport", 0);
             setBool("fec", false);
             setBool("asrc", true);
             setBool("dscp", true);
+            setBool("systemAudio", false);
+            if (isStandaloneApp())
+                setBool("multiCapture", true);
             break;
         default:
             break;
@@ -2682,17 +3215,85 @@ void ${targetName}AudioProcessor::applyPreset(int presetIndex, bool restartIfRun
 void ${targetName}AudioProcessor::startStream() {
     wantRunning_.store(true, std::memory_order_relaxed);
 
-    // Always tear down the capture thread BEFORE stopping/restarting transport
+    // Always tear down external capture threads BEFORE stopping/restarting transport
     // to guarantee strict single-producer access to UdpAudioTransport's FIFO.
     systemCaptureStreaming_.store(false, std::memory_order_release);
+    multiCaptureStreaming_.store(false, std::memory_order_release);
     systemCapture_.stop();
+    multiCapture_.stop();
 
     auto cfg = buildTransportConfig();
     const bool isTx = apvts.getRawParameterValue("mode")->load() < 0.5f;
+    const bool wantMultiCapture = isTx
+        && isStandaloneApp()
+        && (apvts.getRawParameterValue("multiCapture")->load() > 0.5f);
     const bool wantSysAudio = isTx
+        && !wantMultiCapture
         && isStandaloneApp()
         && lanbridge::SystemAudioCapture::isSupported()
         && (apvts.getRawParameterValue("systemAudio")->load() > 0.5f);
+
+    if (wantMultiCapture) {
+        uint32_t devSr = static_cast<uint32_t>((std::max)(8000.0, currentSampleRate_.load(std::memory_order_relaxed)));
+        int devCh = getSelectedChannels();
+        const int reqCh = (std::max)(1, (std::min)(static_cast<int>(lanbridge::kMaxChannels), devCh));
+
+        const bool started = multiCapture_.start([this, devSr](const float* data, int numFrames, int numChannels) {
+            if (!multiCaptureStreaming_.load(std::memory_order_acquire)
+                || !transport.isRunning() || !transport.isSender())
+                return;
+
+            const size_t total = static_cast<size_t>(numFrames * numChannels);
+            if (multiScratch_.size() < total) return;
+
+            const float gainLinear = juce::Decibels::decibelsToGain(apvts.getRawParameterValue("gain")->load());
+            const bool muted = apvts.getRawParameterValue("mute")->load() > 0.5f;
+            const int testMode = juce::jlimit(0, 2, static_cast<int>(apvts.getRawParameterValue("testSignal")->load()));
+            const double sr = static_cast<double>(multiCapture_.getSampleRate() > 0 ? multiCapture_.getSampleRate() : devSr);
+
+            float peakL = 0.0f, peakR = 0.0f;
+            double sumLR = 0.0, sumLL = 0.0, sumRR = 0.0;
+
+            for (int s = 0; s < numFrames; ++s) {
+                float l = 0.0f, r = 0.0f;
+                for (int ch = 0; ch < numChannels; ++ch) {
+                    const float raw = testMode > 0
+                        ? nextTestSample(ch, testMode, sr)
+                        : data[static_cast<size_t>(s * numChannels + ch)];
+                    const float v = muted ? 0.0f : raw * gainLinear;
+                    multiScratch_[static_cast<size_t>(s * numChannels + ch)] = v;
+                    if ((ch % 2) == 0) peakL = juce::jmax(peakL, std::abs(v));
+                    else               peakR = juce::jmax(peakR, std::abs(v));
+                    if (ch == 0) l = v;
+                    if (ch == 1) r = v;
+                }
+                if (numChannels == 1) { r = l; peakR = peakL; }
+                sumLR += static_cast<double>(l) * r;
+                sumLL += static_cast<double>(l) * l;
+                sumRR += static_cast<double>(r) * r;
+            }
+
+            transport.pushAudioInterleaved(multiScratch_.data(), numFrames, numChannels);
+
+            const double denom = std::sqrt(sumLL * sumRR);
+            const float corr = denom > 1e-9 ? static_cast<float>(sumLR / denom) : 1.0f;
+            meterPeakL.store(peakL, std::memory_order_relaxed);
+            meterPeakR.store(peakR, std::memory_order_relaxed);
+            meterCorrelation.store(corr, std::memory_order_relaxed);
+        }, reqCh, devSr, devCh);
+
+        if (started) {
+            cfg.codec.sampleRate = devSr;
+            cfg.codec.channels = static_cast<uint8_t>(juce::jlimit(1, static_cast<int>(lanbridge::kMaxChannels), devCh));
+            multiScratch_.assign(static_cast<size_t>(4096 * devCh), 0.0f);
+            transport.startSender(cfg);
+            multiCaptureStreaming_.store(true, std::memory_order_release);
+            return;
+        }
+        // Fallback: keep transport running cleanly so UI shows the exact capture error
+        transport.startSender(cfg);
+        return;
+    }
 
     if (wantSysAudio) {
         uint32_t sysSr = static_cast<uint32_t>((std::max)(8000.0, currentSampleRate_.load(std::memory_order_relaxed)));
@@ -2759,16 +3360,20 @@ void ${targetName}AudioProcessor::startStream() {
 void ${targetName}AudioProcessor::stopStream() {
     wantRunning_.store(false, std::memory_order_relaxed);
     systemCaptureStreaming_.store(false, std::memory_order_release);
+    multiCaptureStreaming_.store(false, std::memory_order_release);
     systemCapture_.stop();
+    multiCapture_.stop();
     transport.stopTransport();
 }
 
 void ${targetName}AudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
     const int hostCh = getTotalNumInputChannels() > 0 ? getTotalNumInputChannels() : getTotalNumOutputChannels();
-    const int maxChannels = juce::jlimit(1, 4, hostCh);
+    const int maxChannels = juce::jlimit(1, static_cast<int>(lanbridge::kMaxChannels), hostCh);
     currentSampleRate_.store(sampleRate, std::memory_order_relaxed);
     currentChannels_.store(maxChannels, std::memory_order_relaxed);
-    interleavedScratch_.assign(static_cast<size_t>((std::max)(64, samplesPerBlock) * 4 * 4), 0.0f);
+    interleavedScratch_.assign(
+        static_cast<size_t>((std::max)(64, samplesPerBlock) * 4) * static_cast<size_t>(lanbridge::kMaxChannels),
+        0.0f);
 
     if (wantRunning_.load(std::memory_order_relaxed)) {
         startStream();
@@ -2777,16 +3382,23 @@ void ${targetName}AudioProcessor::prepareToPlay(double sampleRate, int samplesPe
 
 void ${targetName}AudioProcessor::releaseResources() {
     systemCaptureStreaming_.store(false, std::memory_order_release);
+    multiCaptureStreaming_.store(false, std::memory_order_release);
     systemCapture_.stop();
+    multiCapture_.stop();
     transport.stopTransport();
 }
 
 bool ${targetName}AudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const {
     const auto outSet = layouts.getMainOutputChannelSet();
-    return layouts.getMainInputChannelSet() == outSet
-        && (outSet == juce::AudioChannelSet::mono()
-         || outSet == juce::AudioChannelSet::stereo()
-         || outSet == juce::AudioChannelSet::quadraphonic());
+    if (layouts.getMainInputChannelSet() != outSet)
+        return false;
+    if (outSet == juce::AudioChannelSet::mono()
+        || outSet == juce::AudioChannelSet::stereo()
+        || outSet == juce::AudioChannelSet::quadraphonic())
+        return true;
+    return outSet.isDiscreteLayout()
+        && outSet.size() >= 1
+        && outSet.size() <= static_cast<int>(lanbridge::kMaxChannels);
 }
 
 float ${targetName}AudioProcessor::nextTestSample(int channel, int mode, double sampleRate) noexcept {
@@ -2828,11 +3440,6 @@ void ${targetName}AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     const int numChannels = buffer.getNumChannels();
     if (numSamples <= 0 || numChannels <= 0) return;
 
-    const int activeCh = juce::jlimit(1, juce::jmin(4, numChannels), getSelectedChannels());
-    const size_t needed = static_cast<size_t>(numSamples * activeCh);
-    if (interleavedScratch_.size() < needed)
-        return; // Safety guard without allocating on audio thread
-
     const double sr = (std::max)(8000.0, currentSampleRate_.load(std::memory_order_relaxed));
     const float gainLinear = juce::Decibels::decibelsToGain(apvts.getRawParameterValue("gain")->load());
     const bool muted = apvts.getRawParameterValue("mute")->load() > 0.5f;
@@ -2843,15 +3450,16 @@ void ${targetName}AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     double sumLR = 0.0, sumLL = 0.0, sumRR = 0.0;
 
     if (isTx) {
-        // When PC system loopback is active on Standalone, the WASAPI capture thread
-        // owns FIFO writes and meters exclusively. Clear host output to prevent feedback.
-        if (systemCaptureStreaming_.load(std::memory_order_acquire)) {
+        // When external Standalone capture (XR18 / WASAPI Loopback) is active,
+        // that thread owns FIFO writes and meters exclusively. Clear host output.
+        if (multiCaptureStreaming_.load(std::memory_order_acquire)
+            || systemCaptureStreaming_.load(std::memory_order_acquire)) {
             buffer.clear();
             return;
         }
 
         const bool txActive = transport.isRunning() && transport.isSender();
-        const int txCh = juce::jlimit(1, juce::jmin(4, numChannels),
+        const int txCh = juce::jlimit(1, juce::jmin(static_cast<int>(lanbridge::kMaxChannels), numChannels),
                                       txActive ? transport.getActiveTxChannels() : getSelectedChannels());
         const size_t txNeeded = static_cast<size_t>(numSamples * txCh);
         if (interleavedScratch_.size() < txNeeded)
@@ -2865,8 +3473,10 @@ void ${targetName}AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
                     : buffer.getSample(ch, s);
                 const float v = muted ? 0.0f : raw * gainLinear;
                 interleavedScratch_[static_cast<size_t>(s * txCh + ch)] = v;
-                if (ch == 0) { l = v; peakL = juce::jmax(peakL, std::abs(v)); }
-                if (ch == 1) { r = v; peakR = juce::jmax(peakR, std::abs(v)); }
+                if ((ch % 2) == 0) peakL = juce::jmax(peakL, std::abs(v));
+                else               peakR = juce::jmax(peakR, std::abs(v));
+                if (ch == 0) l = v;
+                if (ch == 1) r = v;
             }
             if (txCh == 1) { r = l; peakR = peakL; }
             sumLR += static_cast<double>(l) * r;
@@ -2876,7 +3486,7 @@ void ${targetName}AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
         if (txActive && transport.getActiveTxChannels() == txCh)
             transport.pushAudioInterleaved(interleavedScratch_.data(), numSamples, txCh);
     } else {
-        const int rxCh = juce::jlimit(1, 4, transport.getLastRxChannels());
+        const int rxCh = juce::jlimit(1, static_cast<int>(lanbridge::kMaxChannels), transport.getLastRxChannels());
         const size_t rxNeeded = static_cast<size_t>(numSamples * rxCh);
         if (interleavedScratch_.size() < rxNeeded)
             return;
@@ -2895,8 +3505,10 @@ void ${targetName}AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
                     : interleavedScratch_[static_cast<size_t>(s * rxCh + srcCh)];
                 const float v = muted ? 0.0f : raw * gainLinear;
                 buffer.setSample(ch, s, v);
-                if (ch == 0) { l = v; peakL = juce::jmax(peakL, std::abs(v)); }
-                if (ch == 1) { r = v; peakR = juce::jmax(peakR, std::abs(v)); }
+                if ((ch % 2) == 0) peakL = juce::jmax(peakL, std::abs(v));
+                else               peakR = juce::jmax(peakR, std::abs(v));
+                if (ch == 0) l = v;
+                if (ch == 1) r = v;
             }
             if (numChannels == 1) { r = l; peakR = peakL; }
             sumLR += static_cast<double>(l) * r;
@@ -3413,6 +4025,8 @@ private:
     juce::ToggleButton dscpButton_;
     juce::ToggleButton discoveryButton_;
     juce::ToggleButton systemAudioButton_;
+    juce::ToggleButton multiCaptureButton_;
+    juce::TextButton xr18SetupButton_;
 
     // APVTS attachments (declared AFTER controls so they destruct first)
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> codecAttach_;
@@ -3429,6 +4043,7 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> dscpAttach_;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> discoveryAttach_;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> systemAudioAttach_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> multiCaptureAttach_;
 
     // Meter & telemetry state
     float displayPeakL_ = 0.0f;
@@ -3456,6 +4071,7 @@ private:
 
   const editorCpp = `#include "PluginEditor.h"
 #include "Assets/LanBridgeLogo.h"
+#include <juce_audio_utils/juce_audio_utils.h>
 #include <cmath>
 
 namespace {
@@ -3515,7 +4131,7 @@ ${targetName}AudioProcessorEditor::${targetName}AudioProcessorEditor(${targetNam
         "Кабель 1 Gbps (PCM24)",
         "Wi-Fi Економ (ADPCM)",
         "Wi-Fi 48к (Opus 128)",
-        "4 канали (PCM16)"
+        "XR18 18 кан. (MixToPC)"
     };
     for (size_t i = 0; i < presetButtons_.size(); ++i) {
         presetButtons_[i].setButtonText(tr(presetLabels[i]));
@@ -3632,7 +4248,15 @@ ${targetName}AudioProcessorEditor::${targetName}AudioProcessorEditor(${targetNam
     addAndMakeVisible(jitterBox_);
 
     styleDarkCombo(channelsBox_);
-    channelsBox_.addItemList({ tr("1 кан."), tr("2 кан."), tr("4 кан.") }, 1);
+    channelsBox_.addItemList({
+        tr("1 кан."),
+        tr("2 кан."),
+        tr("4 кан."),
+        tr("8 кан."),
+        tr("18 кан. (XR18)"),
+        tr("24 кан."),
+        tr("32 кан.")
+    }, 1);
     channelsBox_.onChange = [this] {
         if (uiReady_ && processor_.isStreamRunning()) processor_.startStream();
     };
@@ -3678,7 +4302,7 @@ ${targetName}AudioProcessorEditor::${targetName}AudioProcessorEditor(${targetNam
     dscpButton_.onClick = [this] { if (uiReady_ && processor_.isStreamRunning()) processor_.startStream(); };
     discoveryButton_.onClick = [this] { if (uiReady_ && processor_.isStreamRunning()) processor_.startStream(); };
 
-    systemAudioButton_.setButtonText(tr("Звук ПК (Loopback)"));
+    systemAudioButton_.setButtonText(tr("Звук ПК"));
     styleToggle(systemAudioButton_);
     const bool canCapturePc = processor_.isStandaloneApp() && processor_.isSystemAudioSupported();
     systemAudioButton_.setEnabled(canCapturePc);
@@ -3693,28 +4317,63 @@ ${targetName}AudioProcessorEditor::${targetName}AudioProcessorEditor(${targetNam
         if (uiReady_ && processor_.isStreamRunning()) processor_.startStream();
     };
 
+    multiCaptureButton_.setButtonText(tr("XR18 / 18 кан."));
+    styleToggle(multiCaptureButton_);
+    const bool canMultiCapture = processor_.isStandaloneApp();
+    multiCaptureButton_.setEnabled(canMultiCapture);
+    multiCaptureButton_.setTooltip(
+        canMultiCapture
+            ? tr("Захоплювати 18/32 каналів напряму з Behringer X AIR XR18 (без Reaper) — потік MixToPC")
+            : tr("Доступно в окремій десктопній програмі LanBridge Standalone")
+    );
+    multiCaptureButton_.onClick = [this] {
+        if (uiReady_ && processor_.isStreamRunning()) processor_.startStream();
+    };
+
+    xr18SetupButton_.setButtonText(tr("Входи..."));
+    xr18SetupButton_.setColour(juce::TextButton::buttonColourId, kBgRecess);
+    xr18SetupButton_.setColour(juce::TextButton::textColourOffId, kTextMain);
+    xr18SetupButton_.setEnabled(canMultiCapture);
+    xr18SetupButton_.onClick = [this] {
+        auto* sel = new juce::AudioDeviceSelectorComponent(
+            processor_.getMultiCaptureManager(),
+            1, 32, 0, 0, false, false, true, false);
+        sel->setSize(520, 420);
+        juce::DialogWindow::LaunchOptions opts;
+        opts.content.setOwned(sel);
+        opts.dialogTitle = tr("Входи аудіо (Behringer X AIR XR18 / 18 кан.)");
+        opts.dialogBackgroundColour = kBgPanel;
+        opts.escapeKeyTriggersCloseButton = true;
+        opts.useNativeTitleBar = true;
+        opts.resizable = false;
+        opts.launchAsync();
+    };
+
     addAndMakeVisible(muteButton_);
     addAndMakeVisible(fecButton_);
     addAndMakeVisible(asrcButton_);
     addAndMakeVisible(dscpButton_);
     addAndMakeVisible(discoveryButton_);
     addAndMakeVisible(systemAudioButton_);
+    addAndMakeVisible(multiCaptureButton_);
+    addAndMakeVisible(xr18SetupButton_);
 
     // Wire APVTS attachments so EVERY control drives real DSP parameters
-    codecAttach_      = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "codec", codecBox_);
-    bufferAttach_     = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "buffer", bufferBox_);
-    jitterAttach_     = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "jitter", jitterBox_);
-    channelsAttach_   = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "channels", channelsBox_);
-    testSignalAttach_ = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "testSignal", testSignalBox_);
-    bitrateAttach_    = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(processor_.apvts, "bitrate", bitrateSlider_);
-    flacLevelAttach_  = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(processor_.apvts, "flacLevel", flacLevelSlider_);
-    gainAttach_       = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(processor_.apvts, "gain", gainSlider_);
-    muteAttach_       = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "mute", muteButton_);
-    fecAttach_        = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "fec", fecButton_);
-    asrcAttach_       = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "asrc", asrcButton_);
-    dscpAttach_       = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "dscp", dscpButton_);
-    discoveryAttach_  = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "discovery", discoveryButton_);
-    systemAudioAttach_ = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "systemAudio", systemAudioButton_);
+    codecAttach_        = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "codec", codecBox_);
+    bufferAttach_       = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "buffer", bufferBox_);
+    jitterAttach_       = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "jitter", jitterBox_);
+    channelsAttach_     = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "channels", channelsBox_);
+    testSignalAttach_   = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "testSignal", testSignalBox_);
+    bitrateAttach_      = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(processor_.apvts, "bitrate", bitrateSlider_);
+    flacLevelAttach_    = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(processor_.apvts, "flacLevel", flacLevelSlider_);
+    gainAttach_         = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(processor_.apvts, "gain", gainSlider_);
+    muteAttach_         = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "mute", muteButton_);
+    fecAttach_          = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "fec", fecButton_);
+    asrcAttach_         = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "asrc", asrcButton_);
+    dscpAttach_         = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "dscp", dscpButton_);
+    discoveryAttach_    = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "discovery", discoveryButton_);
+    systemAudioAttach_  = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "systemAudio", systemAudioButton_);
+    multiCaptureAttach_ = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "multiCapture", multiCaptureButton_);
 
     uiReady_ = true;
     startTimerHz(30);
@@ -3814,6 +4473,14 @@ void ${targetName}AudioProcessorEditor::handlePresetClick(int presetIndex) {
         hostEditor_.repaint();
     }
 
+    if (presetIndex == 3) {
+        nameEditor_.setText("MixToPC", juce::dontSendNotification);
+        nameEditor_.repaint();
+    } else if (presetIndex == 0 && nameEditor_.getText().trim().equalsIgnoreCase("MixToPC")) {
+        nameEditor_.setText("PCToOBS", juce::dontSendNotification);
+        nameEditor_.repaint();
+    }
+
     // Suppress attachment-driven onChange restarts so transport restarts only once
     uiReady_ = false;
     processor_.applyPreset(presetIndex, false);
@@ -3827,10 +4494,10 @@ void ${targetName}AudioProcessorEditor::handlePresetClick(int presetIndex) {
     );
 
     const char* names[4] = {
-        "Пресет: Кабель 1 Gbps",
+        "Пресет: Кабель 1 Gbps (v3 OBS-сумісний)",
         "Пресет: Wi-Fi Економ (ADPCM + Unicast)",
         "Пресет: Opus 128 кбіт/с (Unicast)",
-        "Пресет: 4 канали (PCM16)"
+        "Пресет: XR18 18 кан. (MixToPC, v4 синхр.)"
     };
     feedbackText_ = tr(names[juce::jlimit(0, 3, presetIndex)]);
     feedbackTimer_ = 90;
@@ -3923,7 +4590,7 @@ void ${targetName}AudioProcessorEditor::timerCallback() {
         codecIdx == 0 && bufIdx == 1 && chIdx == 1 && trIdx == 0,
         codecIdx == 4 && bufIdx == 4 && chIdx == 1 && trIdx == 1,
         codecIdx == 3 && bufIdx == 3 && chIdx == 1 && trIdx == 1,
-        codecIdx == 1 && bufIdx == 2 && chIdx == 2 && trIdx == 0
+        codecIdx == 0 && bufIdx == 2 && chIdx == 4 && trIdx == 0
     };
     for (size_t i = 0; i < presetButtons_.size(); ++i) {
         presetButtons_[i].setColour(juce::TextButton::buttonColourId, presetActive[i] ? juce::Colour(0xff2c2416) : kBgRecess);
@@ -4011,8 +4678,9 @@ void ${targetName}AudioProcessorEditor::paint(juce::Graphics& g) {
     g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
     const juce::String encBadge = processor_.transport.isEncryptionEnabled() ? tr(" ШИФР.") : tr(" ВІДКР.");
     const juce::String modePrefix = isTx
-        ? (processor_.isSystemAudioActive() ? tr("TX ПК [") : "TX [")
-        : "RX [";
+        ? (processor_.isMultiCaptureActive() ? tr("TX XR18 [")
+            : (processor_.isSystemAudioActive() ? tr("TX ПК [") : "TX ["))
+        : (processor_.transport.getActiveProtocolVersion() == 4 ? "RX v4 [" : "RX [");
     const juce::String statusText = running
         ? modePrefix + idBadge + encBadge + (isTx ? "] -> " : "] <- ")
             + processor_.transport.getActiveHost() + ":" + juce::String(processor_.transport.getActivePort())
@@ -4033,7 +4701,7 @@ void ${targetName}AudioProcessorEditor::paint(juce::Graphics& g) {
     g.drawText(tr("IP цього ПК: ") + localIpText_, 300, 138, 524, 20, juce::Justification::right);
 
     g.setColour(kTextDim);
-    g.drawText(tr("Для Wi-Fi краще Unicast"), 580, 166, 244, 16, juce::Justification::right);
+    g.drawText(tr("Для Wi-Fi краще Unicast"), 648, 166, 176, 16, juce::Justification::right);
     g.drawText(tr("IP / Multicast адреса"), 36, 192, 196, 14, juce::Justification::left);
     g.drawText(tr("UDP Порт"), 240, 192, 76, 14, juce::Justification::left);
     g.drawText(tr("Імʼя / фільтр (* = будь-який)"), 324, 192, 206, 14, juce::Justification::left);
@@ -4054,11 +4722,11 @@ void ${targetName}AudioProcessorEditor::paint(juce::Graphics& g) {
 
     g.setColour(kTextDim);
     g.setFont(juce::FontOptions(11.0f));
-    g.drawText(tr("Кодек"), 36, 326, 178, 14, juce::Justification::left);
-    g.drawText(tr("Буфер / пакет"), 222, 326, 112, 14, juce::Justification::left);
-    g.drawText(tr("Jitter-буфер"), 342, 326, 108, 14, juce::Justification::left);
-    g.drawText(tr("Канали"), 458, 326, 96, 14, juce::Justification::left);
-    g.drawText(tr("Тестовий сигнал"), 562, 326, 262, 14, juce::Justification::left);
+    g.drawText(tr("Кодек"), 36, 326, 172, 14, juce::Justification::left);
+    g.drawText(tr("Буфер / пакет"), 214, 326, 106, 14, juce::Justification::left);
+    g.drawText(tr("Jitter-буфер"), 326, 326, 98, 14, juce::Justification::left);
+    g.drawText(tr("Канали"), 430, 326, 134, 14, juce::Justification::left);
+    g.drawText(tr("Тестовий сигнал"), 570, 326, 254, 14, juce::Justification::left);
 
     g.drawText(tr("Бітрейт Opus"), 36, 376, 104, 16, juce::Justification::left);
     g.drawText(tr("Рівень FLAC"), 440, 376, 94, 16, juce::Justification::left);
@@ -4170,17 +4838,23 @@ void ${targetName}AudioProcessorEditor::paint(juce::Graphics& g) {
         g.drawText(text, 62, y, 750, 16, juce::Justification::left);
     };
 
-    if (m.mtuSafe) {
-        drawDiag(593, kGreen, tr("UDP-пакет оптимальний: ") + juce::String(m.bytesPerPacket)
+    if (m.isChunkedV4 && m.mtuSafe) {
+        drawDiag(593, kGreen, tr("Протокол v4 (фазово-синхр.): ") + juce::String(m.chunksPerFrame)
+            + tr("x UDP-чанків по <=") + juce::String(m.bytesPerPacket)
+            + tr(" Б (без фрагментації, 18/32 кан.)."));
+    } else if (m.mtuSafe) {
+        drawDiag(593, kGreen, tr("Протокол v3 (OBS-сумісний): UDP ") + juce::String(m.bytesPerPacket)
             + tr(" Б (без фрагментації, ліміт MTU 1472 Б)."));
     } else {
         drawDiag(593, kRed, tr("ПОМИЛКА MTU: пакет ") + juce::String(m.bytesPerPacket)
-            + tr(" Б перевищує 1472 Б. Зменште буфер або оберіть FLAC / PCM16."));
+            + tr(" Б перевищує 1472 Б. Зменште буфер або оберіть PCM16."));
     }
 
     const int codecIdxDiag = static_cast<int>(processor_.apvts.getRawParameterValue("codec")->load());
     const uint64_t droppedDiag = processor_.transport.getDroppedPackets();
     const juce::String sysErr = processor_.getSystemAudioError();
+    const juce::String multiErr = processor_.getMultiCaptureError();
+    const bool wantMultiUi = processor_.isStandaloneApp() && (processor_.apvts.getRawParameterValue("multiCapture")->load() > 0.5f);
     const juce::String activeHostDiag = processor_.transport.getActiveHost().trim();
     const auto localIpTokens = juce::StringArray::fromTokens(localIpText_, ", ", "");
     const bool isSelfUnicastTx = isTx && processor_.getSelectedTransportMode() == 1
@@ -4200,6 +4874,16 @@ void ${targetName}AudioProcessorEditor::paint(juce::Graphics& g) {
             + tr("). Вкажіть IP ПРИЙМАЧА та натисніть «Застосувати»."));
     } else if (processor_.getSelectedTransportMode() == 0 && droppedDiag > 20) {
         drawDiag(611, kRed, tr("ВТРАТИ НА MULTICAST: Wi-Fi ріже multicast! Перемкніть TX і RX на Unicast (IP приймача)."));
+    } else if (isTx && wantMultiUi && multiErr.isNotEmpty()) {
+        drawDiag(611, kRed, tr("XR18 / Багатокан.: ") + multiErr);
+    } else if (isTx && processor_.isMultiCaptureActive()) {
+        const juce::String devName = processor_.getMultiCaptureDeviceName().isNotEmpty()
+            ? processor_.getMultiCaptureDeviceName()
+            : tr("Аудіопристрій");
+        drawDiag(611, kGreen, tr("XR18 / Багатокан.: ") + devName + " · "
+            + juce::String(processor_.getCurrentSampleRate() / 1000.0, 1) + tr(" кГц · ")
+            + juce::String(processor_.getHostChannels()) + tr(" кан. -> потік \\"")
+            + processor_.getStreamName() + "\\"");
     } else if (isTx && processor_.isSystemAudioActive() && sysErr.isNotEmpty()) {
         drawDiag(611, kRed, tr("Звук ПК (Loopback): ") + sysErr);
     } else if (isTx && processor_.isSystemAudioActive()) {
@@ -4207,9 +4891,9 @@ void ${targetName}AudioProcessorEditor::paint(juce::Graphics& g) {
             + juce::String(processor_.getCurrentSampleRate() / 1000.0, 1) + tr(" кГц · ")
             + juce::String(processor_.getHostChannels()) + tr(" кан. — весь звук Windows йде в ефір."));
     } else if (m.opusRateWarning) {
-        drawDiag(611, kAccent, tr("УВАГА Opus: частота не 48 кГц — оберіть ADPCM 4:1 або µ-law для Wi-Fi на 44.1 кГц."));
+        drawDiag(611, kAccent, tr("УВАГА Opus: для >2 кан. або не-48 кГц передається PCM24."));
     } else if (codecIdxDiag == 2) {
-        drawDiag(611, kAccent, tr("FLAC зараз передається як PCM24 (~2.1 Мбіт/с). Для Wi-Fi оберіть ADPCM 4:1 або µ-law."));
+        drawDiag(611, kAccent, tr("FLAC зараз передається як PCM24. Для Wi-Fi оберіть ADPCM 4:1 або µ-law."));
     } else if (m.requestedChannels > m.activeChannels) {
         drawDiag(611, kAccent, tr("Канали: обрано ") + juce::String(m.requestedChannels)
             + tr(" кан., але хост надає ") + juce::String(m.activeChannels) + tr(" кан. (працює без помилок у ")
@@ -4262,10 +4946,12 @@ void ${targetName}AudioProcessorEditor::resized() {
     }
 
     // Card 2: Transport switcher + network inputs + discovery
-    transportButtons_[0].setBounds(36, 162, 102, 24);
-    transportButtons_[1].setBounds(144, 162, 102, 24);
-    transportButtons_[2].setBounds(252, 162, 114, 24);
-    systemAudioButton_.setBounds(382, 162, 190, 24);
+    transportButtons_[0].setBounds(36, 162, 86, 24);
+    transportButtons_[1].setBounds(126, 162, 74, 24);
+    transportButtons_[2].setBounds(204, 162, 98, 24);
+    systemAudioButton_.setBounds(312, 162, 108, 24);
+    multiCaptureButton_.setBounds(424, 162, 134, 24);
+    xr18SetupButton_.setBounds(562, 162, 78, 24);
 
     hostEditor_.setBounds(36, 207, 196, 26);
     portEditor_.setBounds(240, 207, 76, 26);
@@ -4275,11 +4961,11 @@ void ${targetName}AudioProcessorEditor::resized() {
     discoveredBox_.setBounds(36, 253, 788, 26);
 
     // Card 3: Codec row + sliders + toggles
-    codecBox_.setBounds(36, 341, 178, 26);
-    bufferBox_.setBounds(222, 341, 112, 26);
-    jitterBox_.setBounds(342, 341, 108, 26);
-    channelsBox_.setBounds(458, 341, 96, 26);
-    testSignalBox_.setBounds(562, 341, 262, 26);
+    codecBox_.setBounds(36, 341, 172, 26);
+    bufferBox_.setBounds(214, 341, 106, 26);
+    jitterBox_.setBounds(326, 341, 98, 26);
+    channelsBox_.setBounds(430, 341, 134, 26);
+    testSignalBox_.setBounds(570, 341, 254, 26);
 
     bitrateSlider_.setBounds(140, 372, 282, 24);
     flacLevelSlider_.setBounds(534, 372, 290, 24);
@@ -4595,6 +5281,20 @@ git push origin v${config.version}
       category: 'dsp',
       summary: 'Нативне захоплення звуку Windows (браузер, плеєр, ігри) для Standalone TX',
       content: systemAudioCaptureCpp,
+    },
+    {
+      path: 'Source/Audio/MultiChannelCapture.h',
+      language: 'cpp',
+      category: 'dsp',
+      summary: 'Пряме захоплення 18/32 каналів (Behringer X AIR XR18 / ASIO / CoreAudio) у Standalone.',
+      content: multiChannelCaptureHeader,
+    },
+    {
+      path: 'Source/Audio/MultiChannelCapture.cpp',
+      language: 'cpp',
+      category: 'dsp',
+      summary: 'Реалізація MultiChannelCapture на базі juce::AudioDeviceManager.',
+      content: multiChannelCaptureCpp,
     },
     {
       path: '.github/workflows/build-obs.yml',

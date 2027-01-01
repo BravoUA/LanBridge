@@ -1,5 +1,6 @@
 #include "PluginEditor.h"
 #include "Assets/LanBridgeLogo.h"
+#include <juce_audio_utils/juce_audio_utils.h>
 #include <cmath>
 
 namespace {
@@ -59,7 +60,7 @@ LanBridgeAudioProcessorEditor::LanBridgeAudioProcessorEditor(LanBridgeAudioProce
         "Кабель 1 Gbps (PCM24)",
         "Wi-Fi Економ (ADPCM)",
         "Wi-Fi 48к (Opus 128)",
-        "4 канали (PCM16)"
+        "XR18 18 кан. (MixToPC)"
     };
     for (size_t i = 0; i < presetButtons_.size(); ++i) {
         presetButtons_[i].setButtonText(tr(presetLabels[i]));
@@ -176,7 +177,15 @@ LanBridgeAudioProcessorEditor::LanBridgeAudioProcessorEditor(LanBridgeAudioProce
     addAndMakeVisible(jitterBox_);
 
     styleDarkCombo(channelsBox_);
-    channelsBox_.addItemList({ tr("1 кан."), tr("2 кан."), tr("4 кан.") }, 1);
+    channelsBox_.addItemList({
+        tr("1 кан."),
+        tr("2 кан."),
+        tr("4 кан."),
+        tr("8 кан."),
+        tr("18 кан. (XR18)"),
+        tr("24 кан."),
+        tr("32 кан.")
+    }, 1);
     channelsBox_.onChange = [this] {
         if (uiReady_ && processor_.isStreamRunning()) processor_.startStream();
     };
@@ -222,7 +231,7 @@ LanBridgeAudioProcessorEditor::LanBridgeAudioProcessorEditor(LanBridgeAudioProce
     dscpButton_.onClick = [this] { if (uiReady_ && processor_.isStreamRunning()) processor_.startStream(); };
     discoveryButton_.onClick = [this] { if (uiReady_ && processor_.isStreamRunning()) processor_.startStream(); };
 
-    systemAudioButton_.setButtonText(tr("Звук ПК (Loopback)"));
+    systemAudioButton_.setButtonText(tr("Звук ПК"));
     styleToggle(systemAudioButton_);
     const bool canCapturePc = processor_.isStandaloneApp() && processor_.isSystemAudioSupported();
     systemAudioButton_.setEnabled(canCapturePc);
@@ -237,28 +246,63 @@ LanBridgeAudioProcessorEditor::LanBridgeAudioProcessorEditor(LanBridgeAudioProce
         if (uiReady_ && processor_.isStreamRunning()) processor_.startStream();
     };
 
+    multiCaptureButton_.setButtonText(tr("XR18 / 18 кан."));
+    styleToggle(multiCaptureButton_);
+    const bool canMultiCapture = processor_.isStandaloneApp();
+    multiCaptureButton_.setEnabled(canMultiCapture);
+    multiCaptureButton_.setTooltip(
+        canMultiCapture
+            ? tr("Захоплювати 18/32 каналів напряму з Behringer X AIR XR18 (без Reaper) — потік MixToPC")
+            : tr("Доступно в окремій десктопній програмі LanBridge Standalone")
+    );
+    multiCaptureButton_.onClick = [this] {
+        if (uiReady_ && processor_.isStreamRunning()) processor_.startStream();
+    };
+
+    xr18SetupButton_.setButtonText(tr("Входи..."));
+    xr18SetupButton_.setColour(juce::TextButton::buttonColourId, kBgRecess);
+    xr18SetupButton_.setColour(juce::TextButton::textColourOffId, kTextMain);
+    xr18SetupButton_.setEnabled(canMultiCapture);
+    xr18SetupButton_.onClick = [this] {
+        auto* sel = new juce::AudioDeviceSelectorComponent(
+            processor_.getMultiCaptureManager(),
+            1, 32, 0, 0, false, false, true, false);
+        sel->setSize(520, 420);
+        juce::DialogWindow::LaunchOptions opts;
+        opts.content.setOwned(sel);
+        opts.dialogTitle = tr("Входи аудіо (Behringer X AIR XR18 / 18 кан.)");
+        opts.dialogBackgroundColour = kBgPanel;
+        opts.escapeKeyTriggersCloseButton = true;
+        opts.useNativeTitleBar = true;
+        opts.resizable = false;
+        opts.launchAsync();
+    };
+
     addAndMakeVisible(muteButton_);
     addAndMakeVisible(fecButton_);
     addAndMakeVisible(asrcButton_);
     addAndMakeVisible(dscpButton_);
     addAndMakeVisible(discoveryButton_);
     addAndMakeVisible(systemAudioButton_);
+    addAndMakeVisible(multiCaptureButton_);
+    addAndMakeVisible(xr18SetupButton_);
 
     // Wire APVTS attachments so EVERY control drives real DSP parameters
-    codecAttach_      = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "codec", codecBox_);
-    bufferAttach_     = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "buffer", bufferBox_);
-    jitterAttach_     = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "jitter", jitterBox_);
-    channelsAttach_   = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "channels", channelsBox_);
-    testSignalAttach_ = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "testSignal", testSignalBox_);
-    bitrateAttach_    = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(processor_.apvts, "bitrate", bitrateSlider_);
-    flacLevelAttach_  = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(processor_.apvts, "flacLevel", flacLevelSlider_);
-    gainAttach_       = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(processor_.apvts, "gain", gainSlider_);
-    muteAttach_       = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "mute", muteButton_);
-    fecAttach_        = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "fec", fecButton_);
-    asrcAttach_       = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "asrc", asrcButton_);
-    dscpAttach_       = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "dscp", dscpButton_);
-    discoveryAttach_  = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "discovery", discoveryButton_);
-    systemAudioAttach_ = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "systemAudio", systemAudioButton_);
+    codecAttach_        = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "codec", codecBox_);
+    bufferAttach_       = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "buffer", bufferBox_);
+    jitterAttach_       = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "jitter", jitterBox_);
+    channelsAttach_     = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "channels", channelsBox_);
+    testSignalAttach_   = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(processor_.apvts, "testSignal", testSignalBox_);
+    bitrateAttach_      = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(processor_.apvts, "bitrate", bitrateSlider_);
+    flacLevelAttach_    = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(processor_.apvts, "flacLevel", flacLevelSlider_);
+    gainAttach_         = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(processor_.apvts, "gain", gainSlider_);
+    muteAttach_         = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "mute", muteButton_);
+    fecAttach_          = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "fec", fecButton_);
+    asrcAttach_         = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "asrc", asrcButton_);
+    dscpAttach_         = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "dscp", dscpButton_);
+    discoveryAttach_    = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "discovery", discoveryButton_);
+    systemAudioAttach_  = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "systemAudio", systemAudioButton_);
+    multiCaptureAttach_ = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor_.apvts, "multiCapture", multiCaptureButton_);
 
     uiReady_ = true;
     startTimerHz(30);
@@ -358,6 +402,14 @@ void LanBridgeAudioProcessorEditor::handlePresetClick(int presetIndex) {
         hostEditor_.repaint();
     }
 
+    if (presetIndex == 3) {
+        nameEditor_.setText("MixToPC", juce::dontSendNotification);
+        nameEditor_.repaint();
+    } else if (presetIndex == 0 && nameEditor_.getText().trim().equalsIgnoreCase("MixToPC")) {
+        nameEditor_.setText("PCToOBS", juce::dontSendNotification);
+        nameEditor_.repaint();
+    }
+
     // Suppress attachment-driven onChange restarts so transport restarts only once
     uiReady_ = false;
     processor_.applyPreset(presetIndex, false);
@@ -371,10 +423,10 @@ void LanBridgeAudioProcessorEditor::handlePresetClick(int presetIndex) {
     );
 
     const char* names[4] = {
-        "Пресет: Кабель 1 Gbps",
+        "Пресет: Кабель 1 Gbps (v3 OBS-сумісний)",
         "Пресет: Wi-Fi Економ (ADPCM + Unicast)",
         "Пресет: Opus 128 кбіт/с (Unicast)",
-        "Пресет: 4 канали (PCM16)"
+        "Пресет: XR18 18 кан. (MixToPC, v4 синхр.)"
     };
     feedbackText_ = tr(names[juce::jlimit(0, 3, presetIndex)]);
     feedbackTimer_ = 90;
@@ -467,7 +519,7 @@ void LanBridgeAudioProcessorEditor::timerCallback() {
         codecIdx == 0 && bufIdx == 1 && chIdx == 1 && trIdx == 0,
         codecIdx == 4 && bufIdx == 4 && chIdx == 1 && trIdx == 1,
         codecIdx == 3 && bufIdx == 3 && chIdx == 1 && trIdx == 1,
-        codecIdx == 1 && bufIdx == 2 && chIdx == 2 && trIdx == 0
+        codecIdx == 0 && bufIdx == 2 && chIdx == 4 && trIdx == 0
     };
     for (size_t i = 0; i < presetButtons_.size(); ++i) {
         presetButtons_[i].setColour(juce::TextButton::buttonColourId, presetActive[i] ? juce::Colour(0xff2c2416) : kBgRecess);
@@ -555,8 +607,9 @@ void LanBridgeAudioProcessorEditor::paint(juce::Graphics& g) {
     g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
     const juce::String encBadge = processor_.transport.isEncryptionEnabled() ? tr(" ШИФР.") : tr(" ВІДКР.");
     const juce::String modePrefix = isTx
-        ? (processor_.isSystemAudioActive() ? tr("TX ПК [") : "TX [")
-        : "RX [";
+        ? (processor_.isMultiCaptureActive() ? tr("TX XR18 [")
+            : (processor_.isSystemAudioActive() ? tr("TX ПК [") : "TX ["))
+        : (processor_.transport.getActiveProtocolVersion() == 4 ? "RX v4 [" : "RX [");
     const juce::String statusText = running
         ? modePrefix + idBadge + encBadge + (isTx ? "] -> " : "] <- ")
             + processor_.transport.getActiveHost() + ":" + juce::String(processor_.transport.getActivePort())
@@ -577,7 +630,7 @@ void LanBridgeAudioProcessorEditor::paint(juce::Graphics& g) {
     g.drawText(tr("IP цього ПК: ") + localIpText_, 300, 138, 524, 20, juce::Justification::right);
 
     g.setColour(kTextDim);
-    g.drawText(tr("Для Wi-Fi краще Unicast"), 580, 166, 244, 16, juce::Justification::right);
+    g.drawText(tr("Для Wi-Fi краще Unicast"), 648, 166, 176, 16, juce::Justification::right);
     g.drawText(tr("IP / Multicast адреса"), 36, 192, 196, 14, juce::Justification::left);
     g.drawText(tr("UDP Порт"), 240, 192, 76, 14, juce::Justification::left);
     g.drawText(tr("Імʼя / фільтр (* = будь-який)"), 324, 192, 206, 14, juce::Justification::left);
@@ -598,11 +651,11 @@ void LanBridgeAudioProcessorEditor::paint(juce::Graphics& g) {
 
     g.setColour(kTextDim);
     g.setFont(juce::FontOptions(11.0f));
-    g.drawText(tr("Кодек"), 36, 326, 178, 14, juce::Justification::left);
-    g.drawText(tr("Буфер / пакет"), 222, 326, 112, 14, juce::Justification::left);
-    g.drawText(tr("Jitter-буфер"), 342, 326, 108, 14, juce::Justification::left);
-    g.drawText(tr("Канали"), 458, 326, 96, 14, juce::Justification::left);
-    g.drawText(tr("Тестовий сигнал"), 562, 326, 262, 14, juce::Justification::left);
+    g.drawText(tr("Кодек"), 36, 326, 172, 14, juce::Justification::left);
+    g.drawText(tr("Буфер / пакет"), 214, 326, 106, 14, juce::Justification::left);
+    g.drawText(tr("Jitter-буфер"), 326, 326, 98, 14, juce::Justification::left);
+    g.drawText(tr("Канали"), 430, 326, 134, 14, juce::Justification::left);
+    g.drawText(tr("Тестовий сигнал"), 570, 326, 254, 14, juce::Justification::left);
 
     g.drawText(tr("Бітрейт Opus"), 36, 376, 104, 16, juce::Justification::left);
     g.drawText(tr("Рівень FLAC"), 440, 376, 94, 16, juce::Justification::left);
@@ -714,17 +767,23 @@ void LanBridgeAudioProcessorEditor::paint(juce::Graphics& g) {
         g.drawText(text, 62, y, 750, 16, juce::Justification::left);
     };
 
-    if (m.mtuSafe) {
-        drawDiag(593, kGreen, tr("UDP-пакет оптимальний: ") + juce::String(m.bytesPerPacket)
+    if (m.isChunkedV4 && m.mtuSafe) {
+        drawDiag(593, kGreen, tr("Протокол v4 (фазово-синхр.): ") + juce::String(m.chunksPerFrame)
+            + tr("x UDP-чанків по <=") + juce::String(m.bytesPerPacket)
+            + tr(" Б (без фрагментації, 18/32 кан.)."));
+    } else if (m.mtuSafe) {
+        drawDiag(593, kGreen, tr("Протокол v3 (OBS-сумісний): UDP ") + juce::String(m.bytesPerPacket)
             + tr(" Б (без фрагментації, ліміт MTU 1472 Б)."));
     } else {
         drawDiag(593, kRed, tr("ПОМИЛКА MTU: пакет ") + juce::String(m.bytesPerPacket)
-            + tr(" Б перевищує 1472 Б. Зменште буфер або оберіть FLAC / PCM16."));
+            + tr(" Б перевищує 1472 Б. Зменште буфер або оберіть PCM16."));
     }
 
     const int codecIdxDiag = static_cast<int>(processor_.apvts.getRawParameterValue("codec")->load());
     const uint64_t droppedDiag = processor_.transport.getDroppedPackets();
     const juce::String sysErr = processor_.getSystemAudioError();
+    const juce::String multiErr = processor_.getMultiCaptureError();
+    const bool wantMultiUi = processor_.isStandaloneApp() && (processor_.apvts.getRawParameterValue("multiCapture")->load() > 0.5f);
     const juce::String activeHostDiag = processor_.transport.getActiveHost().trim();
     const auto localIpTokens = juce::StringArray::fromTokens(localIpText_, ", ", "");
     const bool isSelfUnicastTx = isTx && processor_.getSelectedTransportMode() == 1
@@ -744,6 +803,16 @@ void LanBridgeAudioProcessorEditor::paint(juce::Graphics& g) {
             + tr("). Вкажіть IP ПРИЙМАЧА та натисніть «Застосувати»."));
     } else if (processor_.getSelectedTransportMode() == 0 && droppedDiag > 20) {
         drawDiag(611, kRed, tr("ВТРАТИ НА MULTICAST: Wi-Fi ріже multicast! Перемкніть TX і RX на Unicast (IP приймача)."));
+    } else if (isTx && wantMultiUi && multiErr.isNotEmpty()) {
+        drawDiag(611, kRed, tr("XR18 / Багатокан.: ") + multiErr);
+    } else if (isTx && processor_.isMultiCaptureActive()) {
+        const juce::String devName = processor_.getMultiCaptureDeviceName().isNotEmpty()
+            ? processor_.getMultiCaptureDeviceName()
+            : tr("Аудіопристрій");
+        drawDiag(611, kGreen, tr("XR18 / Багатокан.: ") + devName + " · "
+            + juce::String(processor_.getCurrentSampleRate() / 1000.0, 1) + tr(" кГц · ")
+            + juce::String(processor_.getHostChannels()) + tr(" кан. -> потік \"")
+            + processor_.getStreamName() + "\"");
     } else if (isTx && processor_.isSystemAudioActive() && sysErr.isNotEmpty()) {
         drawDiag(611, kRed, tr("Звук ПК (Loopback): ") + sysErr);
     } else if (isTx && processor_.isSystemAudioActive()) {
@@ -751,9 +820,9 @@ void LanBridgeAudioProcessorEditor::paint(juce::Graphics& g) {
             + juce::String(processor_.getCurrentSampleRate() / 1000.0, 1) + tr(" кГц · ")
             + juce::String(processor_.getHostChannels()) + tr(" кан. — весь звук Windows йде в ефір."));
     } else if (m.opusRateWarning) {
-        drawDiag(611, kAccent, tr("УВАГА Opus: частота не 48 кГц — оберіть ADPCM 4:1 або µ-law для Wi-Fi на 44.1 кГц."));
+        drawDiag(611, kAccent, tr("УВАГА Opus: для >2 кан. або не-48 кГц передається PCM24."));
     } else if (codecIdxDiag == 2) {
-        drawDiag(611, kAccent, tr("FLAC зараз передається як PCM24 (~2.1 Мбіт/с). Для Wi-Fi оберіть ADPCM 4:1 або µ-law."));
+        drawDiag(611, kAccent, tr("FLAC зараз передається як PCM24. Для Wi-Fi оберіть ADPCM 4:1 або µ-law."));
     } else if (m.requestedChannels > m.activeChannels) {
         drawDiag(611, kAccent, tr("Канали: обрано ") + juce::String(m.requestedChannels)
             + tr(" кан., але хост надає ") + juce::String(m.activeChannels) + tr(" кан. (працює без помилок у ")
@@ -806,10 +875,12 @@ void LanBridgeAudioProcessorEditor::resized() {
     }
 
     // Card 2: Transport switcher + network inputs + discovery
-    transportButtons_[0].setBounds(36, 162, 102, 24);
-    transportButtons_[1].setBounds(144, 162, 102, 24);
-    transportButtons_[2].setBounds(252, 162, 114, 24);
-    systemAudioButton_.setBounds(382, 162, 190, 24);
+    transportButtons_[0].setBounds(36, 162, 86, 24);
+    transportButtons_[1].setBounds(126, 162, 74, 24);
+    transportButtons_[2].setBounds(204, 162, 98, 24);
+    systemAudioButton_.setBounds(312, 162, 108, 24);
+    multiCaptureButton_.setBounds(424, 162, 134, 24);
+    xr18SetupButton_.setBounds(562, 162, 78, 24);
 
     hostEditor_.setBounds(36, 207, 196, 26);
     portEditor_.setBounds(240, 207, 76, 26);
@@ -819,11 +890,11 @@ void LanBridgeAudioProcessorEditor::resized() {
     discoveredBox_.setBounds(36, 253, 788, 26);
 
     // Card 3: Codec row + sliders + toggles
-    codecBox_.setBounds(36, 341, 178, 26);
-    bufferBox_.setBounds(222, 341, 112, 26);
-    jitterBox_.setBounds(342, 341, 108, 26);
-    channelsBox_.setBounds(458, 341, 96, 26);
-    testSignalBox_.setBounds(562, 341, 262, 26);
+    codecBox_.setBounds(36, 341, 172, 26);
+    bufferBox_.setBounds(214, 341, 106, 26);
+    jitterBox_.setBounds(326, 341, 98, 26);
+    channelsBox_.setBounds(430, 341, 134, 26);
+    testSignalBox_.setBounds(570, 341, 254, 26);
 
     bitrateSlider_.setBounds(140, 372, 282, 24);
     flacLevelSlider_.setBounds(534, 372, 290, 24);

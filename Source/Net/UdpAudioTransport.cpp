@@ -18,7 +18,12 @@ namespace lanbridge {
 
 UdpAudioTransport::UdpAudioTransport()
     : juce::Thread("LanBridgeNetWorker"),
-      ringBuffer_(kRingCapacitySamples * 4, 0.0f) {}
+      ringBuffer_(static_cast<size_t>(kRingCapacitySamples), 0.0f) {
+    for (auto& slot : jitterRing_)
+        slot.payload.assign(kMaxFramePayload + PacketCipher::kTagBytes, 0);
+    for (auto& r : reassembly_)
+        r.data.assign(kMaxFramePayload, 0);
+}
 
 UdpAudioTransport::~UdpAudioTransport() {
     stopTransport();
@@ -33,15 +38,27 @@ bool UdpAudioTransport::isMulticastIp(const juce::String& ip) {
 
 int UdpAudioTransport::computeEffectiveTxFrames(const TransportConfig& cfg) noexcept {
     int requested = (std::max)(32, (std::min)(1024, cfg.framesPerPacket));
-    const int ch = (std::max)(1, (std::min)(4, static_cast<int>(cfg.codec.channels)));
+    const int ch = (std::max)(1, (std::min)(static_cast<int>(kMaxChannels), static_cast<int>(cfg.codec.channels)));
 
+    // Protocol v4 (>4 ch, e.g. 18ch Behringer XR18 MixToPC):
+    // Split full phase-locked frame into MTU-safe UDP chunks under kMaxFramePayload.
+    if (ch > 4) {
+        const int maxFramesCap = 512;
+        requested = (std::min)(requested, maxFramesCap);
+        const int bytesPerFrame = (cfg.codec.codec == CodecId::PCM16 ? 2
+                                 : (cfg.codec.codec == CodecId::MuLaw ? 1 : 3)) * ch;
+        const int maxSafeFrames = (std::max)(32, static_cast<int>(kMaxFramePayload) / (std::max)(1, bytesPerFrame));
+        return (std::min)(requested, maxSafeFrames);
+    }
+
+    // Protocol v3 (1..4 ch, e.g. stereo PCToOBS — 100% obs-lanbridge compatible)
     if (cfg.codec.codec == CodecId::Opus) {
         const int opusFrames = AudioCodec::quantizeOpusFrames(requested, cfg.codec.sampleRate);
         if (opusFrames > 0 && ch <= 2)
             return opusFrames;
     }
 
-    // Clamp frame count strictly inside MTU-safe payload (leaving room for PSK auth tag)
+    // Clamp frame count strictly inside single-packet MTU-safe payload (leaving room for PSK auth tag)
     const size_t maxPlain = cfg.psk.trim().isNotEmpty()
         ? (kMaxUdpPayload - PacketCipher::kTagBytes)
         : kMaxUdpPayload;
@@ -63,6 +80,7 @@ int UdpAudioTransport::computeEffectiveTxFrames(const TransportConfig& cfg) noex
 
 void UdpAudioTransport::resetJitterBuffer() noexcept {
     for (auto& slot : jitterRing_) slot.valid = false;
+    for (auto& r : reassembly_) { r.inUse = false; r.receivedMask = 0; }
     jitterPrimed_ = false;
     hasRxSeq_ = false;
     nextPlaySeq_ = 0;
@@ -85,8 +103,9 @@ void UdpAudioTransport::startSender(const TransportConfig& cfg) {
     isSenderAtomic_.store(true, std::memory_order_relaxed);
 
     codec_.configure(cfg.codec);
-    const int safeTxCh = (std::max)(1, (std::min)(4, static_cast<int>(codec_.getSettings().channels)));
+    const int safeTxCh = (std::max)(1, (std::min)(static_cast<int>(kMaxChannels), static_cast<int>(codec_.getSettings().channels)));
     activeTxChannels_.store(safeTxCh, std::memory_order_relaxed);
+    activeProtocolVersion_.store(safeTxCh > 4 ? kProtocolVersionV4 : kProtocolVersion, std::memory_order_relaxed);
     const auto trimmedPsk = cfg.psk.trim();
     cipher_.setPassphrase(trimmedPsk.isNotEmpty() ? trimmedPsk.toRawUTF8() : nullptr);
     encryptionEnabled_.store(cipher_.isEnabled(), std::memory_order_relaxed);
@@ -119,7 +138,7 @@ void UdpAudioTransport::startSender(const TransportConfig& cfg) {
 
     const auto rawSock = socket_->getRawSocketHandle();
     if (rawSock >= 0) {
-        const int bufBytes = 262144;
+        const int bufBytes = 1048576; // 1 MB TX queue for 18/32ch burst frames
 #if defined(_WIN32)
         setsockopt(static_cast<SOCKET>(rawSock), SOL_SOCKET, SO_SNDBUF,
                    reinterpret_cast<const char*>(&bufBytes), sizeof(bufBytes));
@@ -201,8 +220,9 @@ void UdpAudioTransport::startReceiver(const TransportConfig& cfg) {
     const auto trimmedPsk = cfg.psk.trim();
     cipher_.setPassphrase(trimmedPsk.isNotEmpty() ? trimmedPsk.toRawUTF8() : nullptr);
     encryptionEnabled_.store(cipher_.isEnabled(), std::memory_order_relaxed);
-    lastPlayoutCh_ = (std::max)(static_cast<uint8_t>(1), (std::min)(static_cast<uint8_t>(4), cfg.codec.channels));
+    lastPlayoutCh_ = (std::max)(static_cast<uint8_t>(1), (std::min)(kMaxChannels, cfg.codec.channels));
     lastRxChannels_.store(lastPlayoutCh_, std::memory_order_relaxed);
+    activeProtocolVersion_.store(lastPlayoutCh_ > 4 ? kProtocolVersionV4 : kProtocolVersion, std::memory_order_relaxed);
     drift_.prepare(lastPlayoutCh_, framesPerPacket_ * (std::max)(2, jitterPackets_ + 1));
 
     fifo_.reset();
@@ -231,7 +251,7 @@ void UdpAudioTransport::startReceiver(const TransportConfig& cfg) {
 
     const auto rawSock = socket_->getRawSocketHandle();
     if (rawSock >= 0) {
-        const int bufBytes = 262144;
+        const int bufBytes = 1048576; // 1 MB RX queue for 18/32ch burst frames
 #if defined(_WIN32)
         setsockopt(static_cast<SOCKET>(rawSock), SOL_SOCKET, SO_RCVBUF,
                    reinterpret_cast<const char*>(&bufBytes), sizeof(bufBytes));
@@ -362,7 +382,7 @@ void UdpAudioTransport::decodeAndPush(const JitterSlot* slot, uint32_t /*expecte
         // Genuine packet loss after jitter window expires -> PLC (Opus) or silence concealment
         droppedPackets_.fetch_add(1, std::memory_order_relaxed);
         const int plcMax = (std::max)(1, static_cast<int>(lastPlayoutFrames_));
-        if (static_cast<CodecId>(lastPlayoutCodec_) == CodecId::Opus) {
+        if (static_cast<CodecId>(lastPlayoutCodec_) == CodecId::Opus && lastPlayoutCh_ <= 2) {
             const int plcFrames = codec_.decode(
                 nullptr, 0, CodecId::Opus,
                 lastPlayoutRate_, lastPlayoutCh_,
@@ -403,10 +423,101 @@ void UdpAudioTransport::flushReadyJitter(std::vector<float>& scratch, std::vecto
     }
 }
 
+void UdpAudioTransport::submitCompleteFrame(uint32_t seq, uint32_t sampleRate, uint16_t numFrames,
+                                            uint8_t codec, uint8_t channels,
+                                            const uint8_t* payloadData, size_t payloadLen,
+                                            std::vector<float>& scratch, std::vector<float>& resampled) {
+    packetsTransferred_.fetch_add(1, std::memory_order_relaxed);
+
+    // Fast path when jitter == 0: play immediately, suppress duplicates (resync on TX restart)
+    if (jitterPackets_ == 0) {
+        if (hasRxSeq_) {
+            const int32_t diff = static_cast<int32_t>(seq - nextPlaySeq_);
+            const bool txRestart = (seq < 4 && nextPlaySeq_ > 16);
+            if (diff < 0 && diff > -64 && !txRestart) return;
+            if (diff > 0 && diff < 64) {
+                droppedPackets_.fetch_add(static_cast<uint64_t>(diff), std::memory_order_relaxed);
+            }
+        }
+        hasRxSeq_ = true;
+        nextPlaySeq_ = seq + 1;
+
+        auto& direct = jitterRing_[0];
+        if (payloadLen > direct.payload.size()) return;
+        direct.valid = true;
+        direct.seq = seq;
+        direct.sampleRate = sampleRate;
+        direct.numFrames = numFrames;
+        direct.payloadBytes = static_cast<uint16_t>(payloadLen);
+        direct.codec = codec;
+        direct.channels = channels;
+        std::memcpy(direct.payload.data(), payloadData, payloadLen);
+        direct.valid = false;
+        decodeAndPush(&direct, seq, scratch, resampled);
+        return;
+    }
+
+    if (!hasRxSeq_) {
+        hasRxSeq_ = true;
+        nextPlaySeq_ = seq;
+        highestRxSeq_ = seq;
+        jitterPrimed_ = false;
+        jitterCount_ = 0;
+    }
+
+    const int32_t delta = static_cast<int32_t>(seq - nextPlaySeq_);
+    const bool txRestart = (seq < 4 && nextPlaySeq_ > 16);
+    if (delta < -64 || delta > 64 || txRestart) {
+        resetJitterBuffer();
+        hasRxSeq_ = true;
+        nextPlaySeq_ = seq;
+        highestRxSeq_ = seq;
+    } else if (delta < 0) {
+        return;
+    }
+
+    const bool isTrulyOutOfOrder = static_cast<int32_t>(seq - highestRxSeq_) < 0;
+    if (!isTrulyOutOfOrder)
+        highestRxSeq_ = seq;
+
+    while (static_cast<int32_t>(seq - nextPlaySeq_) >= static_cast<int32_t>(kJitterSlots)) {
+        auto& head = jitterRing_[static_cast<size_t>(nextPlaySeq_) % kJitterSlots];
+        if (head.valid && head.seq == nextPlaySeq_) {
+            head.valid = false;
+            --jitterCount_;
+            decodeAndPush(&head, nextPlaySeq_, scratch, resampled);
+        } else {
+            decodeAndPush(nullptr, nextPlaySeq_, scratch, resampled);
+        }
+        ++nextPlaySeq_;
+    }
+
+    auto& slot = jitterRing_[static_cast<size_t>(seq) % kJitterSlots];
+    if (slot.valid && slot.seq == seq)
+        return;
+
+    if (isTrulyOutOfOrder)
+        reorderedPackets_.fetch_add(1, std::memory_order_relaxed);
+
+    if (payloadLen > slot.payload.size()) return;
+    if (!slot.valid) ++jitterCount_;
+    slot.valid = true;
+    slot.seq = seq;
+    slot.sampleRate = sampleRate;
+    slot.numFrames = numFrames;
+    slot.payloadBytes = static_cast<uint16_t>(payloadLen);
+    slot.codec = codec;
+    slot.channels = channels;
+    std::memcpy(slot.payload.data(), payloadData, payloadLen);
+
+    flushReadyJitter(scratch, resampled, false);
+}
+
 void UdpAudioTransport::run() {
-    std::vector<uint8_t> packet(sizeof(FrameHeader) + kMaxUdpPayload + PacketCipher::kTagBytes, 0);
-    std::vector<float> scratch(2048 * 4, 0.0f);
-    std::vector<float> resampled(2048 * 4, 0.0f);
+    std::vector<uint8_t> packet(sizeof(FrameHeaderV4) + kMaxUdpPayload + PacketCipher::kTagBytes, 0);
+    std::vector<uint8_t> frameBuf(kMaxFramePayload + PacketCipher::kTagBytes, 0);
+    std::vector<float> scratch(2048 * static_cast<size_t>(kMaxChannels), 0.0f);
+    std::vector<float> resampled(2048 * static_cast<size_t>(kMaxChannels), 0.0f);
 
     while (!threadShouldExit() && active_.load(std::memory_order_relaxed)) {
         if (isSender_) {
@@ -427,42 +538,49 @@ void UdpAudioTransport::run() {
             pullAudioInterleaved(scratch.data(), framesPerPacket_, settings.channels);
 
             CodecId actualCodec = settings.codec;
-            const size_t maxPlain = cipher_.isEnabled()
-                ? (kMaxUdpPayload - PacketCipher::kTagBytes)
-                : kMaxUdpPayload;
+            const bool useV4 = (settings.channels > 4);
+            const size_t encodeCap = useV4
+                ? kMaxFramePayload
+                : (cipher_.isEnabled() ? (kMaxUdpPayload - PacketCipher::kTagBytes) : kMaxUdpPayload);
+
             size_t encodedBytes = codec_.encode(
                 scratch.data(), framesPerPacket_,
-                packet.data() + sizeof(FrameHeader),
-                maxPlain,
+                frameBuf.data(),
+                encodeCap,
                 actualCodec
             );
 
-            if (encodedBytes > 0) {
-                uint8_t flags = 0;
+            if (encodedBytes > 0 && socket_) {
+                uint8_t baseFlags = 0;
                 if (enableRtpAes67_)
-                    flags |= static_cast<uint8_t>(PacketFlags::Aes67Rtp);
-                if (cipher_.isEnabled()) {
-                    encodedBytes = cipher_.seal(packet.data() + sizeof(FrameHeader), encodedBytes, sequence_);
-                    flags |= static_cast<uint8_t>(PacketFlags::Encrypted);
-                }
+                    baseFlags |= static_cast<uint8_t>(PacketFlags::Aes67Rtp);
 
-                FrameHeader hdr {};
-                hdr.magic = kMagic;
-                hdr.version = kProtocolVersion;
-                hdr.codec = static_cast<uint8_t>(actualCodec);
-                hdr.channels = settings.channels;
-                hdr.flags = flags;
-                hdr.streamId = streamId_.load(std::memory_order_relaxed);
-                hdr.sequence = sequence_++;
-                hdr.timestamp = timestamp_;
-                hdr.sampleRate = settings.sampleRate;
-                hdr.numFrames = static_cast<uint16_t>(framesPerPacket_);
-                hdr.payloadBytes = static_cast<uint16_t>(encodedBytes);
-                timestamp_ += static_cast<uint32_t>(framesPerPacket_);
+                if (!useV4) {
+                    // Protocol v3 (1..4 ch, e.g. PCToOBS — 100% obs-lanbridge compatible)
+                    uint8_t flags = baseFlags;
+                    size_t wirePayload = encodedBytes;
+                    std::memcpy(packet.data() + sizeof(FrameHeader), frameBuf.data(), encodedBytes);
+                    if (cipher_.isEnabled()) {
+                        wirePayload = cipher_.seal(packet.data() + sizeof(FrameHeader), encodedBytes, sequence_);
+                        flags |= static_cast<uint8_t>(PacketFlags::Encrypted);
+                    }
 
-                const int totalBytes = static_cast<int>(sizeof(FrameHeader) + encodedBytes);
-                std::memcpy(packet.data(), &hdr, sizeof(FrameHeader));
-                if (socket_) {
+                    FrameHeader hdr {};
+                    hdr.magic = kMagic;
+                    hdr.version = kProtocolVersion;
+                    hdr.codec = static_cast<uint8_t>(actualCodec);
+                    hdr.channels = settings.channels;
+                    hdr.flags = flags;
+                    hdr.streamId = streamId_.load(std::memory_order_relaxed);
+                    hdr.sequence = sequence_++;
+                    hdr.timestamp = timestamp_;
+                    hdr.sampleRate = settings.sampleRate;
+                    hdr.numFrames = static_cast<uint16_t>(framesPerPacket_);
+                    hdr.payloadBytes = static_cast<uint16_t>(wirePayload);
+                    timestamp_ += static_cast<uint32_t>(framesPerPacket_);
+
+                    const int totalBytes = static_cast<int>(sizeof(FrameHeader) + wirePayload);
+                    std::memcpy(packet.data(), &hdr, sizeof(FrameHeader));
                     const int sent = socket_->write(activeHost_, activePort_, packet.data(), totalBytes);
                     if (sent > 0) {
                         packetsTransferred_.fetch_add(1, std::memory_order_relaxed);
@@ -475,6 +593,69 @@ void UdpAudioTransport::run() {
                         lastSocketError_.store(errno, std::memory_order_relaxed);
 #endif
                     }
+                } else {
+                    // Protocol v4 (phase-locked chunked multi-channel frame, e.g. 18ch XR18 MixToPC)
+                    const uint32_t frameSeq = sequence_++;
+                    const uint32_t frameTs = timestamp_;
+                    timestamp_ += static_cast<uint32_t>(framesPerPacket_);
+
+                    const size_t chunkStride = cipher_.isEnabled()
+                        ? (kMaxChunkPayload - PacketCipher::kTagBytes)
+                        : kMaxChunkPayload;
+                    const size_t chunkCount = (encodedBytes + chunkStride - 1) / chunkStride;
+                    if (chunkCount == 0 || chunkCount > kMaxChunksPerFrame) continue;
+
+                    uint64_t frameBytesSent = 0;
+                    bool allOk = true;
+                    uint8_t flags = baseFlags | (cipher_.isEnabled() ? static_cast<uint8_t>(PacketFlags::Encrypted) : 0);
+
+                    for (size_t ci = 0; ci < chunkCount; ++ci) {
+                        const size_t offset = ci * chunkStride;
+                        const size_t plainLen = (std::min)(chunkStride, encodedBytes - offset);
+                        std::memcpy(packet.data() + sizeof(FrameHeaderV4), frameBuf.data() + offset, plainLen);
+
+                        size_t wirePayload = plainLen;
+                        if (cipher_.isEnabled()) {
+                            wirePayload = cipher_.seal(packet.data() + sizeof(FrameHeaderV4), plainLen,
+                                                       frameSeq * 64u + static_cast<uint32_t>(ci));
+                        }
+
+                        FrameHeaderV4 hdr {};
+                        hdr.magic = kMagic;
+                        hdr.version = kProtocolVersionV4;
+                        hdr.codec = static_cast<uint8_t>(actualCodec);
+                        hdr.channels = settings.channels;
+                        hdr.flags = flags;
+                        hdr.streamId = streamId_.load(std::memory_order_relaxed);
+                        hdr.sequence = frameSeq;
+                        hdr.timestamp = frameTs;
+                        hdr.sampleRate = settings.sampleRate;
+                        hdr.numFrames = static_cast<uint16_t>(framesPerPacket_);
+                        hdr.payloadBytes = static_cast<uint16_t>(wirePayload);
+                        hdr.chunkIndex = static_cast<uint8_t>(ci);
+                        hdr.chunkCount = static_cast<uint8_t>(chunkCount);
+                        hdr.totalPayloadBytes = static_cast<uint16_t>(encodedBytes);
+
+                        const int totalBytes = static_cast<int>(sizeof(FrameHeaderV4) + wirePayload);
+                        std::memcpy(packet.data(), &hdr, sizeof(FrameHeaderV4));
+                        const int sent = socket_->write(activeHost_, activePort_, packet.data(), totalBytes);
+                        if (sent > 0) {
+                            frameBytesSent += static_cast<uint64_t>(sent);
+                        } else {
+                            allOk = false;
+                            sendErrors_.fetch_add(1, std::memory_order_relaxed);
+#if defined(_WIN32)
+                            lastSocketError_.store(WSAGetLastError(), std::memory_order_relaxed);
+#else
+                            lastSocketError_.store(errno, std::memory_order_relaxed);
+#endif
+                        }
+                    }
+
+                    if (frameBytesSent > 0)
+                        bytesTransferred_.fetch_add(frameBytesSent, std::memory_order_relaxed);
+                    if (allOk)
+                        packetsTransferred_.fetch_add(1, std::memory_order_relaxed);
                 }
             }
         } else {
@@ -486,118 +667,134 @@ void UdpAudioTransport::run() {
             const int received = socket_->read(packet.data(), static_cast<int>(packet.size()), false);
             if (received < static_cast<int>(sizeof(FrameHeader))) continue;
 
-            FrameHeader hdr {};
-            std::memcpy(&hdr, packet.data(), sizeof(FrameHeader));
-            if (!isHeaderValid(hdr)) continue;
-            if (static_cast<size_t>(received) < sizeof(FrameHeader) + hdr.payloadBytes) continue;
+            uint32_t magic = 0;
+            std::memcpy(&magic, packet.data(), sizeof(magic));
+            if (magic != kMagic) continue;
+            const uint8_t ver = packet[4];
 
-            // Filter incoming audio strictly by Stream Name ID (0 = wildcard: accept any)
-            const uint32_t expectedId = streamId_.load(std::memory_order_relaxed);
-            if (expectedId != 0 && hdr.streamId != expectedId) {
-                ignoredPackets_.fetch_add(1, std::memory_order_relaxed);
-                continue;
-            }
+            if (ver == kProtocolVersion) {
+                FrameHeader hdr {};
+                std::memcpy(&hdr, packet.data(), sizeof(FrameHeader));
+                if (!isHeaderValid(hdr)) continue;
+                if (static_cast<size_t>(received) < sizeof(FrameHeader) + hdr.payloadBytes) continue;
 
-            size_t payloadLen = hdr.payloadBytes;
-            const bool pktEncrypted = (hdr.flags & static_cast<uint8_t>(PacketFlags::Encrypted)) != 0;
-            if (pktEncrypted != cipher_.isEnabled()) {
-                authFailedPackets_.fetch_add(1, std::memory_order_relaxed);
-                continue;
-            }
-            if (pktEncrypted) {
-                if (!cipher_.open(packet.data() + sizeof(FrameHeader), hdr.payloadBytes, hdr.sequence, payloadLen)) {
+                const uint32_t expectedId = streamId_.load(std::memory_order_relaxed);
+                if (expectedId != 0 && hdr.streamId != expectedId) {
+                    ignoredPackets_.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+
+                size_t payloadLen = hdr.payloadBytes;
+                const bool pktEncrypted = (hdr.flags & static_cast<uint8_t>(PacketFlags::Encrypted)) != 0;
+                if (pktEncrypted != cipher_.isEnabled()) {
                     authFailedPackets_.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
-            }
-
-            packetsTransferred_.fetch_add(1, std::memory_order_relaxed);
-            bytesTransferred_.fetch_add(static_cast<uint64_t>(received), std::memory_order_relaxed);
-
-            // Fast path when jitter == 0: play immediately, suppress duplicates (resync on TX restart)
-            if (jitterPackets_ == 0) {
-                if (hasRxSeq_) {
-                    const int32_t diff = static_cast<int32_t>(hdr.sequence - nextPlaySeq_);
-                    const bool txRestart = (hdr.sequence < 4 && nextPlaySeq_ > 16);
-                    if (diff < 0 && diff > -64 && !txRestart) continue; // late or duplicate
-                    if (diff > 0 && diff < 64) {
-                        droppedPackets_.fetch_add(static_cast<uint64_t>(diff), std::memory_order_relaxed);
+                if (pktEncrypted) {
+                    if (!cipher_.open(packet.data() + sizeof(FrameHeader), hdr.payloadBytes, hdr.sequence, payloadLen)) {
+                        authFailedPackets_.fetch_add(1, std::memory_order_relaxed);
+                        continue;
                     }
                 }
-                hasRxSeq_ = true;
-                nextPlaySeq_ = hdr.sequence + 1;
 
-                JitterSlot direct {};
-                if (payloadLen > direct.payload.size()) continue;
-                direct.valid = true;
-                direct.seq = hdr.sequence;
-                direct.sampleRate = hdr.sampleRate;
-                direct.numFrames = hdr.numFrames;
-                direct.payloadBytes = static_cast<uint16_t>(payloadLen);
-                direct.codec = hdr.codec;
-                direct.channels = hdr.channels;
-                std::memcpy(direct.payload.data(), packet.data() + sizeof(FrameHeader), payloadLen);
-                decodeAndPush(&direct, hdr.sequence, scratch, resampled);
-                continue;
-            }
+                bytesTransferred_.fetch_add(static_cast<uint64_t>(received), std::memory_order_relaxed);
+                activeProtocolVersion_.store(kProtocolVersion, std::memory_order_relaxed);
+                submitCompleteFrame(hdr.sequence, hdr.sampleRate, hdr.numFrames,
+                                    hdr.codec, hdr.channels,
+                                    packet.data() + sizeof(FrameHeader), payloadLen,
+                                    scratch, resampled);
+            } else if (ver == kProtocolVersionV4) {
+                if (received < static_cast<int>(sizeof(FrameHeaderV4))) continue;
+                FrameHeaderV4 hdr {};
+                std::memcpy(&hdr, packet.data(), sizeof(FrameHeaderV4));
+                if (!isHeaderValidV4(hdr)) continue;
+                if (static_cast<size_t>(received) < sizeof(FrameHeaderV4) + hdr.payloadBytes) continue;
 
-            if (!hasRxSeq_) {
-                hasRxSeq_ = true;
-                nextPlaySeq_ = hdr.sequence;
-                highestRxSeq_ = hdr.sequence;
-                jitterPrimed_ = false;
-                jitterCount_ = 0;
-            }
-
-            const int32_t delta = static_cast<int32_t>(hdr.sequence - nextPlaySeq_);
-            const bool txRestart = (hdr.sequence < 4 && nextPlaySeq_ > 16);
-            // Resync cleanly on sender restart or massive jump
-            if (delta < -64 || delta > 64 || txRestart) {
-                resetJitterBuffer();
-                hasRxSeq_ = true;
-                nextPlaySeq_ = hdr.sequence;
-                highestRxSeq_ = hdr.sequence;
-            } else if (delta < 0) {
-                // Late or duplicate packet (already played or superseded)
-                continue;
-            }
-
-            const bool isTrulyOutOfOrder = static_cast<int32_t>(hdr.sequence - highestRxSeq_) < 0;
-            if (!isTrulyOutOfOrder)
-                highestRxSeq_ = hdr.sequence;
-
-            // If packet arrives beyond the jitter ring horizon, advance playout to make room
-            while (static_cast<int32_t>(hdr.sequence - nextPlaySeq_) >= static_cast<int32_t>(kJitterSlots)) {
-                auto& head = jitterRing_[static_cast<size_t>(nextPlaySeq_) % kJitterSlots];
-                if (head.valid && head.seq == nextPlaySeq_) {
-                    head.valid = false;
-                    --jitterCount_;
-                    decodeAndPush(&head, nextPlaySeq_, scratch, resampled);
-                } else {
-                    decodeAndPush(nullptr, nextPlaySeq_, scratch, resampled);
+                const uint32_t expectedId = streamId_.load(std::memory_order_relaxed);
+                if (expectedId != 0 && hdr.streamId != expectedId) {
+                    ignoredPackets_.fetch_add(1, std::memory_order_relaxed);
+                    continue;
                 }
-                ++nextPlaySeq_;
+
+                size_t plainLen = hdr.payloadBytes;
+                const bool pktEncrypted = (hdr.flags & static_cast<uint8_t>(PacketFlags::Encrypted)) != 0;
+                if (pktEncrypted != cipher_.isEnabled()) {
+                    authFailedPackets_.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                if (pktEncrypted) {
+                    if (!cipher_.open(packet.data() + sizeof(FrameHeaderV4), hdr.payloadBytes,
+                                      hdr.sequence * 64u + static_cast<uint32_t>(hdr.chunkIndex), plainLen)) {
+                        authFailedPackets_.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                }
+
+                bytesTransferred_.fetch_add(static_cast<uint64_t>(received), std::memory_order_relaxed);
+                activeProtocolVersion_.store(kProtocolVersionV4, std::memory_order_relaxed);
+
+                const size_t chunkStride = pktEncrypted
+                    ? (kMaxChunkPayload - PacketCipher::kTagBytes)
+                    : kMaxChunkPayload;
+                const size_t offset = static_cast<size_t>(hdr.chunkIndex) * chunkStride;
+                if (offset + plainLen > hdr.totalPayloadBytes || hdr.totalPayloadBytes > kMaxFramePayload)
+                    continue;
+
+                // Single-chunk fast path
+                if (hdr.chunkCount == 1) {
+                    submitCompleteFrame(hdr.sequence, hdr.sampleRate, hdr.numFrames,
+                                        hdr.codec, hdr.channels,
+                                        packet.data() + sizeof(FrameHeaderV4), plainLen,
+                                        scratch, resampled);
+                    continue;
+                }
+
+                // Find existing reassembly slot, an empty slot, or evict oldest
+                ReassemblySlot* target = nullptr;
+                ReassemblySlot* freeSlot = nullptr;
+                ReassemblySlot* oldestSlot = &reassembly_[0];
+                for (auto& r : reassembly_) {
+                    if (r.inUse && r.seq == hdr.sequence) { target = &r; break; }
+                    if (!r.inUse && freeSlot == nullptr) freeSlot = &r;
+                    if (r.inUse && oldestSlot->inUse && static_cast<int32_t>(r.seq - oldestSlot->seq) < 0)
+                        oldestSlot = &r;
+                }
+
+                if (target == nullptr) {
+                    target = (freeSlot != nullptr) ? freeSlot : oldestSlot;
+                    target->inUse = true;
+                    target->seq = hdr.sequence;
+                    target->sampleRate = hdr.sampleRate;
+                    target->numFrames = hdr.numFrames;
+                    target->totalPayloadBytes = hdr.totalPayloadBytes;
+                    target->codec = hdr.codec;
+                    target->channels = hdr.channels;
+                    target->chunkCount = hdr.chunkCount;
+                    target->receivedMask = 0;
+                } else if (target->chunkCount != hdr.chunkCount || target->totalPayloadBytes != hdr.totalPayloadBytes) {
+                    target->sampleRate = hdr.sampleRate;
+                    target->numFrames = hdr.numFrames;
+                    target->totalPayloadBytes = hdr.totalPayloadBytes;
+                    target->codec = hdr.codec;
+                    target->channels = hdr.channels;
+                    target->chunkCount = hdr.chunkCount;
+                    target->receivedMask = 0;
+                }
+
+                std::memcpy(target->data.data() + offset, packet.data() + sizeof(FrameHeaderV4), plainLen);
+                target->receivedMask |= (1ULL << hdr.chunkIndex);
+
+                const uint64_t fullMask = (hdr.chunkCount >= 64)
+                    ? ~0ULL
+                    : ((1ULL << hdr.chunkCount) - 1ULL);
+                if (target->receivedMask == fullMask) {
+                    target->inUse = false;
+                    submitCompleteFrame(target->seq, target->sampleRate, target->numFrames,
+                                        target->codec, target->channels,
+                                        target->data.data(), target->totalPayloadBytes,
+                                        scratch, resampled);
+                }
             }
-
-            auto& slot = jitterRing_[static_cast<size_t>(hdr.sequence) % kJitterSlots];
-            if (slot.valid && slot.seq == hdr.sequence)
-                continue; // duplicate packet
-
-            if (isTrulyOutOfOrder)
-                reorderedPackets_.fetch_add(1, std::memory_order_relaxed);
-
-            if (payloadLen > slot.payload.size()) continue;
-            if (!slot.valid) ++jitterCount_;
-            slot.valid = true;
-            slot.seq = hdr.sequence;
-            slot.sampleRate = hdr.sampleRate;
-            slot.numFrames = hdr.numFrames;
-            slot.payloadBytes = static_cast<uint16_t>(payloadLen);
-            slot.codec = hdr.codec;
-            slot.channels = hdr.channels;
-            std::memcpy(slot.payload.data(), packet.data() + sizeof(FrameHeader), payloadLen);
-
-            flushReadyJitter(scratch, resampled, false);
         }
     }
 }

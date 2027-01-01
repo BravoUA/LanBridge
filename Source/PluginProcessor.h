@@ -2,6 +2,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "Net/UdpAudioTransport.h"
 #include "Audio/SystemAudioCapture.h"
+#include "Audio/MultiChannelCapture.h"
 #include <array>
 #include <atomic>
 #include <mutex>
@@ -16,6 +17,8 @@ struct LanBridgeMetrics {
     float wireKbps = 0.0f;
     float packetsPerSec = 0.0f;
     int bytesPerPacket = 0;
+    int chunksPerFrame = 1;
+    bool isChunkedV4 = false;
     bool mtuSafe = true;
     int activeChannels = 2;
     int requestedChannels = 2;
@@ -61,6 +64,11 @@ public:
     bool isSystemAudioSupported() const noexcept { return lanbridge::SystemAudioCapture::isSupported(); }
     bool isSystemAudioActive() const noexcept { return systemCaptureStreaming_.load(std::memory_order_relaxed); }
     juce::String getSystemAudioError() const { return systemCapture_.getLastError(); }
+    bool isMultiCaptureActive() const noexcept { return multiCaptureStreaming_.load(std::memory_order_relaxed); }
+    juce::String getMultiCaptureDeviceName() const { return multiCapture_.getDeviceName(); }
+    juce::String getMultiCaptureError() const { return multiCapture_.getLastError(); }
+    juce::AudioDeviceManager& getMultiCaptureManager() noexcept { multiCapture_.ensureInitialised(); return multiCapture_.getDeviceManager(); }
+    static bool hasAsioCompiled() noexcept { return lanbridge::MultiChannelCapture::hasAsioCompiled(); }
 
     juce::String getTargetHost() const;
     int getTargetPort() const;
@@ -98,8 +106,11 @@ private:
     std::atomic<int> currentChannels_ { 2 };
     std::atomic<bool> wantRunning_ { true };
     std::atomic<bool> systemCaptureStreaming_ { false };
+    std::atomic<bool> multiCaptureStreaming_ { false };
     lanbridge::SystemAudioCapture systemCapture_;
+    lanbridge::MultiChannelCapture multiCapture_;
     std::vector<float> sysAudioScratch_;
+    std::vector<float> multiScratch_;
     std::vector<float> interleavedScratch_;
     double testPhase_ = 0.0;
     std::array<double, 4> chordPhases_ { 0.0, 0.0, 0.0, 0.0 };

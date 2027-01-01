@@ -12,6 +12,8 @@ option(ENABLE_OPUS "Enable Opus restricted low-delay codec with FEC" ON)
 option(ENABLE_DISCOVERY "Enable automatic LAN stream discovery beacons" ON)
 option(ENABLE_ASRC "Enable adaptive clock-drift compensation" ON)
 option(ENABLE_ENCRYPTION "Enable optional PSK authenticated encryption" OFF)
+option(ENABLE_ASIO "Enable Steinberg ASIO SDK for 18ch XR18 Windows Standalone capture" OFF)
+set(ASIO_SDK_DIR "" CACHE PATH "Path to Steinberg ASIO SDK root (containing common/iasiodrv.h)")
 
 include(FetchContent)
 
@@ -94,11 +96,17 @@ target_sources(LanBridge PRIVATE
     Source/PluginProcessor.cpp
     Source/PluginEditor.cpp
     Source/Audio/SystemAudioCapture.cpp
+    Source/Audio/MultiChannelCapture.cpp
     Source/Codec/AudioCodec.cpp
     Source/Net/UdpAudioTransport.cpp
 )
 
 target_include_directories(LanBridge PRIVATE Source)
+if(ENABLE_ASIO AND WIN32 AND ASIO_SDK_DIR)
+    target_include_directories(LanBridge PRIVATE "${ASIO_SDK_DIR}/common")
+    target_compile_definitions(LanBridge PUBLIC JUCE_ASIO=1)
+    message(STATUS "ASIO enabled using SDK: ${ASIO_SDK_DIR}")
+endif()
 
 target_compile_definitions(LanBridge PUBLIC
     JUCE_WEB_BROWSER=0

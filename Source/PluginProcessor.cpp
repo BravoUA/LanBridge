@@ -6,6 +6,7 @@
 namespace {
 constexpr double kTwoPi = 6.28318530717958647692;
 constexpr double kChordFreqs[4] = { 261.63, 329.63, 392.00, 493.88 }; // Cmaj7
+constexpr int kChannelTable[7] = { 1, 2, 4, 8, 18, 24, 32 };
 }
 
 LanBridgeAudioProcessor::LanBridgeAudioProcessor()
@@ -21,7 +22,9 @@ LanBridgeAudioProcessor::LanBridgeAudioProcessor()
 
 LanBridgeAudioProcessor::~LanBridgeAudioProcessor() {
     systemCaptureStreaming_.store(false, std::memory_order_release);
+    multiCaptureStreaming_.store(false, std::memory_order_release);
     systemCapture_.stop();
+    multiCapture_.stop();
     transport.stopTransport();
 }
 
@@ -38,7 +41,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout LanBridgeAudioProcessor::cre
     p.push_back(std::make_unique<juce::AudioParameterChoice>("jitter", "Jitter Packets",
         juce::StringArray { "0", "1", "2", "3", "4", "6", "8", "12" }, 3));
     p.push_back(std::make_unique<juce::AudioParameterChoice>("channels", "Channels",
-        juce::StringArray { "1 ch", "2 ch", "4 ch" }, 1));
+        juce::StringArray { "1 ch", "2 ch", "4 ch", "8 ch", "18 ch (XR18)", "24 ch", "32 ch" }, 1));
     p.push_back(std::make_unique<juce::AudioParameterInt>("bitrate", "Opus Bitrate (kbps)",
         32, 512, 128));
     p.push_back(std::make_unique<juce::AudioParameterInt>("flacLevel", "FLAC Level",
@@ -53,6 +56,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout LanBridgeAudioProcessor::cre
     p.push_back(std::make_unique<juce::AudioParameterBool>("dscp", "DSCP QoS", true));
     p.push_back(std::make_unique<juce::AudioParameterBool>("discovery", "LAN Discovery", true));
     p.push_back(std::make_unique<juce::AudioParameterBool>("systemAudio", "PC System Audio Loopback", false));
+    p.push_back(std::make_unique<juce::AudioParameterBool>("multiCapture", "Direct 18ch XR18 Capture", false));
     return { p.begin(), p.end() };
 }
 
@@ -69,9 +73,8 @@ int LanBridgeAudioProcessor::getSelectedJitterPackets() const {
 }
 
 int LanBridgeAudioProcessor::getSelectedChannels() const {
-    static constexpr int kCh[] = { 1, 2, 4 };
-    const int idx = juce::jlimit(0, 2, static_cast<int>(apvts.getRawParameterValue("channels")->load()));
-    return kCh[idx];
+    const int idx = juce::jlimit(0, 6, static_cast<int>(apvts.getRawParameterValue("channels")->load()));
+    return kChannelTable[idx];
 }
 
 int LanBridgeAudioProcessor::getSelectedTransportMode() const {
@@ -99,12 +102,16 @@ juce::String LanBridgeAudioProcessor::getPskKey() const {
 }
 
 double LanBridgeAudioProcessor::getCurrentSampleRate() const noexcept {
+    if (multiCaptureStreaming_.load(std::memory_order_relaxed))
+        return static_cast<double>(multiCapture_.getSampleRate());
     if (systemCaptureStreaming_.load(std::memory_order_relaxed))
         return static_cast<double>(systemCapture_.getSampleRate());
     return currentSampleRate_.load(std::memory_order_relaxed);
 }
 
 int LanBridgeAudioProcessor::getHostChannels() const noexcept {
+    if (multiCaptureStreaming_.load(std::memory_order_relaxed))
+        return multiCapture_.getChannels();
     if (systemCaptureStreaming_.load(std::memory_order_relaxed))
         return systemCapture_.getChannels();
     return currentChannels_.load(std::memory_order_relaxed);
@@ -121,18 +128,18 @@ LanBridgeMetrics LanBridgeAudioProcessor::getStreamMetrics() const {
     const bool fec = apvts.getRawParameterValue("fec")->load() > 0.5f;
     const bool asrc = apvts.getRawParameterValue("asrc")->load() > 0.5f;
 
-    m.requestedChannels = systemCaptureStreaming_.load(std::memory_order_relaxed)
-        ? systemCapture_.getChannels()
-        : getSelectedChannels();
+    m.requestedChannels = multiCaptureStreaming_.load(std::memory_order_relaxed)
+        ? multiCapture_.getChannels()
+        : (systemCaptureStreaming_.load(std::memory_order_relaxed)
+            ? systemCapture_.getChannels()
+            : getSelectedChannels());
     m.activeChannels = juce::jlimit(1, juce::jmax(1, getHostChannels()), m.requestedChannels);
 
     m.bufferMs = static_cast<float>((buf / sr) * 1000.0);
-    m.codecMs = codecIdx == 3 ? 2.5f : 0.0f;
+    m.codecMs = (codecIdx == 3 && m.activeChannels <= 2) ? 2.5f : 0.0f;
     m.networkMs = transportIdx == 1 ? 0.35f : 0.45f;
     m.jitterMs = m.bufferMs * static_cast<float>(jit);
     m.totalMs = m.bufferMs + m.codecMs + m.networkMs + m.jitterMs;
-
-    m.packetsPerSec = static_cast<float>(sr / static_cast<double>(buf));
 
     const bool opusSupportedRate = (std::abs(sr - 8000.0) < 50.0)
                                 || (std::abs(sr - 12000.0) < 50.0)
@@ -143,6 +150,35 @@ LanBridgeMetrics LanBridgeAudioProcessor::getStreamMetrics() const {
     const int effectiveCodecIdx = opusWillFallback ? 0 : codecIdx;
 
     const bool enc = transport.isEncryptionEnabled() || getPskKey().isNotEmpty();
+
+    if (m.activeChannels > 4) {
+        // Protocol v4 chunked phase-locked stream (e.g. 18ch XR18 MixToPC)
+        m.isChunkedV4 = true;
+        const int bytesPerSampleFrame = (effectiveCodecIdx == 1 ? 2 : (effectiveCodecIdx == 5 ? 1 : 3)) * m.activeChannels;
+        const int maxSafeFrames = juce::jlimit(32, 512, static_cast<int>(lanbridge::kMaxFramePayload) / juce::jmax(1, bytesPerSampleFrame));
+        const int effFrames = juce::jmin(buf, maxSafeFrames);
+        int payloadBytes = effFrames * bytesPerSampleFrame;
+        if (effectiveCodecIdx == 4) {
+            payloadBytes = m.activeChannels * 4 + (((effFrames - 1) * m.activeChannels + 1) >> 1);
+        }
+
+        const int chunkStride = enc ? (lanbridge::kMaxChunkPayload - lanbridge::PacketCipher::kTagBytes)
+                                    : lanbridge::kMaxChunkPayload;
+        const int chunks = (std::max)(1, (payloadBytes + chunkStride - 1) / chunkStride);
+        const int chunkWireOverhead = (32 + 28) + (enc ? 16 : 0); // v4 hdr + IP/UDP (+ optional tag)
+        const int maxSingleChunkPayload = (std::min)(chunkStride, payloadBytes);
+        const int totalFrameWireBytes = payloadBytes + chunks * chunkWireOverhead;
+
+        m.chunksPerFrame = chunks;
+        m.packetsPerSec = static_cast<float>(sr / static_cast<double>(effFrames));
+        m.bytesPerPacket = maxSingleChunkPayload + chunkWireOverhead;
+        m.wireKbps = static_cast<float>((totalFrameWireBytes * 8.0 * m.packetsPerSec) / 1000.0);
+        m.mtuSafe = m.bytesPerPacket <= 1472;
+        m.opusRateWarning = (codecIdx == 3);
+        m.asrcOff = !asrc;
+        return m;
+    }
+
     const int headerBytes = (transportIdx == 2 ? 56 : 52) + (enc ? 16 : 0);
     const int maxPlain = enc ? 1420 : 1436;
 
@@ -162,7 +198,6 @@ LanBridgeMetrics LanBridgeAudioProcessor::getStreamMetrics() const {
 
     int payloadBytes = 0;
     if (effectiveCodecIdx == 0 || effectiveCodecIdx == 2) {
-        // Both PCM24 and FLAC (and Opus fallback) emit lossless 24-bit PCM on the wire
         payloadBytes = effFrames * m.activeChannels * 3;
     } else if (effectiveCodecIdx == 1) {
         payloadBytes = effFrames * m.activeChannels * 2;
@@ -236,7 +271,7 @@ lanbridge::TransportConfig LanBridgeAudioProcessor::buildTransportConfig() const
     const int hostCh = juce::jmax(1, currentChannels_.load(std::memory_order_relaxed));
     cfg.codec.codec = static_cast<lanbridge::CodecId>(codecIdx);
     cfg.codec.sampleRate = static_cast<uint32_t>(currentSampleRate_.load(std::memory_order_relaxed));
-    cfg.codec.channels = static_cast<uint8_t>(juce::jlimit(1, juce::jmin(4, hostCh), reqCh));
+    cfg.codec.channels = static_cast<uint8_t>(juce::jlimit(1, juce::jmin(static_cast<int>(lanbridge::kMaxChannels), hostCh), reqCh));
     cfg.codec.opusBitrateBps = static_cast<int>(apvts.getRawParameterValue("bitrate")->load()) * 1000;
     cfg.codec.flacCompressionLevel = juce::jlimit(0, 5, static_cast<int>(apvts.getRawParameterValue("flacLevel")->load()));
     cfg.codec.enableFec = apvts.getRawParameterValue("fec")->load() > 0.5f;
@@ -290,7 +325,7 @@ void LanBridgeAudioProcessor::applyPreset(int presetIndex, bool restartIfRunning
     };
 
     switch (presetIndex) {
-        case 0: // Wired 1 Gbps (PCM24, 64 smp, jitter 1, multicast)
+        case 0: // Wired 1 Gbps Stereo (PCToOBS — v3 OBS-compatible)
             setChoice("codec", 0);
             setChoice("buffer", 1);
             setChoice("jitter", 1);
@@ -299,6 +334,7 @@ void LanBridgeAudioProcessor::applyPreset(int presetIndex, bool restartIfRunning
             setBool("fec", false);
             setBool("asrc", true);
             setBool("dscp", true);
+            setBool("multiCapture", false);
             break;
         case 1: // Wi-Fi Rescue (ADPCM 4:1, 512 smp, jitter 6, Unicast)
             setChoice("codec", 4);
@@ -309,8 +345,9 @@ void LanBridgeAudioProcessor::applyPreset(int presetIndex, bool restartIfRunning
             setBool("fec", false);
             setBool("asrc", true);
             setBool("dscp", true);
+            setBool("multiCapture", false);
             break;
-        case 2: // Opus 128 kbps @ 48 kHz (Opus, 256->240 smp, jitter 4, Unicast)
+        case 2: // Opus 128 kbps @ 48 kHz (Unicast)
             setChoice("codec", 3);
             setInt("bitrate", 128);
             setChoice("buffer", 3);
@@ -320,16 +357,20 @@ void LanBridgeAudioProcessor::applyPreset(int presetIndex, bool restartIfRunning
             setBool("fec", true);
             setBool("asrc", true);
             setBool("dscp", true);
+            setBool("multiCapture", false);
             break;
-        case 3: // 4-Channel Studio (PCM16, 128 smp, jitter 2, 4ch, Multicast)
-            setChoice("codec", 1);
+        case 3: // XR18 18-Channel Phase-Locked (MixToPC — v4 chunked over 1 Gbps LAN)
+            setChoice("codec", 0);
             setChoice("buffer", 2);
             setChoice("jitter", 2);
-            setChoice("channels", 2);
+            setChoice("channels", 4); // 18 ch (XR18)
             setChoice("transport", 0);
             setBool("fec", false);
             setBool("asrc", true);
             setBool("dscp", true);
+            setBool("systemAudio", false);
+            if (isStandaloneApp())
+                setBool("multiCapture", true);
             break;
         default:
             break;
@@ -343,17 +384,85 @@ void LanBridgeAudioProcessor::applyPreset(int presetIndex, bool restartIfRunning
 void LanBridgeAudioProcessor::startStream() {
     wantRunning_.store(true, std::memory_order_relaxed);
 
-    // Always tear down the capture thread BEFORE stopping/restarting transport
+    // Always tear down external capture threads BEFORE stopping/restarting transport
     // to guarantee strict single-producer access to UdpAudioTransport's FIFO.
     systemCaptureStreaming_.store(false, std::memory_order_release);
+    multiCaptureStreaming_.store(false, std::memory_order_release);
     systemCapture_.stop();
+    multiCapture_.stop();
 
     auto cfg = buildTransportConfig();
     const bool isTx = apvts.getRawParameterValue("mode")->load() < 0.5f;
+    const bool wantMultiCapture = isTx
+        && isStandaloneApp()
+        && (apvts.getRawParameterValue("multiCapture")->load() > 0.5f);
     const bool wantSysAudio = isTx
+        && !wantMultiCapture
         && isStandaloneApp()
         && lanbridge::SystemAudioCapture::isSupported()
         && (apvts.getRawParameterValue("systemAudio")->load() > 0.5f);
+
+    if (wantMultiCapture) {
+        uint32_t devSr = static_cast<uint32_t>((std::max)(8000.0, currentSampleRate_.load(std::memory_order_relaxed)));
+        int devCh = getSelectedChannels();
+        const int reqCh = (std::max)(1, (std::min)(static_cast<int>(lanbridge::kMaxChannels), devCh));
+
+        const bool started = multiCapture_.start([this, devSr](const float* data, int numFrames, int numChannels) {
+            if (!multiCaptureStreaming_.load(std::memory_order_acquire)
+                || !transport.isRunning() || !transport.isSender())
+                return;
+
+            const size_t total = static_cast<size_t>(numFrames * numChannels);
+            if (multiScratch_.size() < total) return;
+
+            const float gainLinear = juce::Decibels::decibelsToGain(apvts.getRawParameterValue("gain")->load());
+            const bool muted = apvts.getRawParameterValue("mute")->load() > 0.5f;
+            const int testMode = juce::jlimit(0, 2, static_cast<int>(apvts.getRawParameterValue("testSignal")->load()));
+            const double sr = static_cast<double>(multiCapture_.getSampleRate() > 0 ? multiCapture_.getSampleRate() : devSr);
+
+            float peakL = 0.0f, peakR = 0.0f;
+            double sumLR = 0.0, sumLL = 0.0, sumRR = 0.0;
+
+            for (int s = 0; s < numFrames; ++s) {
+                float l = 0.0f, r = 0.0f;
+                for (int ch = 0; ch < numChannels; ++ch) {
+                    const float raw = testMode > 0
+                        ? nextTestSample(ch, testMode, sr)
+                        : data[static_cast<size_t>(s * numChannels + ch)];
+                    const float v = muted ? 0.0f : raw * gainLinear;
+                    multiScratch_[static_cast<size_t>(s * numChannels + ch)] = v;
+                    if ((ch % 2) == 0) peakL = juce::jmax(peakL, std::abs(v));
+                    else               peakR = juce::jmax(peakR, std::abs(v));
+                    if (ch == 0) l = v;
+                    if (ch == 1) r = v;
+                }
+                if (numChannels == 1) { r = l; peakR = peakL; }
+                sumLR += static_cast<double>(l) * r;
+                sumLL += static_cast<double>(l) * l;
+                sumRR += static_cast<double>(r) * r;
+            }
+
+            transport.pushAudioInterleaved(multiScratch_.data(), numFrames, numChannels);
+
+            const double denom = std::sqrt(sumLL * sumRR);
+            const float corr = denom > 1e-9 ? static_cast<float>(sumLR / denom) : 1.0f;
+            meterPeakL.store(peakL, std::memory_order_relaxed);
+            meterPeakR.store(peakR, std::memory_order_relaxed);
+            meterCorrelation.store(corr, std::memory_order_relaxed);
+        }, reqCh, devSr, devCh);
+
+        if (started) {
+            cfg.codec.sampleRate = devSr;
+            cfg.codec.channels = static_cast<uint8_t>(juce::jlimit(1, static_cast<int>(lanbridge::kMaxChannels), devCh));
+            multiScratch_.assign(static_cast<size_t>(4096 * devCh), 0.0f);
+            transport.startSender(cfg);
+            multiCaptureStreaming_.store(true, std::memory_order_release);
+            return;
+        }
+        // Fallback: keep transport running cleanly so UI shows the exact capture error
+        transport.startSender(cfg);
+        return;
+    }
 
     if (wantSysAudio) {
         uint32_t sysSr = static_cast<uint32_t>((std::max)(8000.0, currentSampleRate_.load(std::memory_order_relaxed)));
@@ -420,16 +529,20 @@ void LanBridgeAudioProcessor::startStream() {
 void LanBridgeAudioProcessor::stopStream() {
     wantRunning_.store(false, std::memory_order_relaxed);
     systemCaptureStreaming_.store(false, std::memory_order_release);
+    multiCaptureStreaming_.store(false, std::memory_order_release);
     systemCapture_.stop();
+    multiCapture_.stop();
     transport.stopTransport();
 }
 
 void LanBridgeAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
     const int hostCh = getTotalNumInputChannels() > 0 ? getTotalNumInputChannels() : getTotalNumOutputChannels();
-    const int maxChannels = juce::jlimit(1, 4, hostCh);
+    const int maxChannels = juce::jlimit(1, static_cast<int>(lanbridge::kMaxChannels), hostCh);
     currentSampleRate_.store(sampleRate, std::memory_order_relaxed);
     currentChannels_.store(maxChannels, std::memory_order_relaxed);
-    interleavedScratch_.assign(static_cast<size_t>((std::max)(64, samplesPerBlock) * 4 * 4), 0.0f);
+    interleavedScratch_.assign(
+        static_cast<size_t>((std::max)(64, samplesPerBlock) * 4) * static_cast<size_t>(lanbridge::kMaxChannels),
+        0.0f);
 
     if (wantRunning_.load(std::memory_order_relaxed)) {
         startStream();
@@ -438,16 +551,23 @@ void LanBridgeAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlo
 
 void LanBridgeAudioProcessor::releaseResources() {
     systemCaptureStreaming_.store(false, std::memory_order_release);
+    multiCaptureStreaming_.store(false, std::memory_order_release);
     systemCapture_.stop();
+    multiCapture_.stop();
     transport.stopTransport();
 }
 
 bool LanBridgeAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const {
     const auto outSet = layouts.getMainOutputChannelSet();
-    return layouts.getMainInputChannelSet() == outSet
-        && (outSet == juce::AudioChannelSet::mono()
-         || outSet == juce::AudioChannelSet::stereo()
-         || outSet == juce::AudioChannelSet::quadraphonic());
+    if (layouts.getMainInputChannelSet() != outSet)
+        return false;
+    if (outSet == juce::AudioChannelSet::mono()
+        || outSet == juce::AudioChannelSet::stereo()
+        || outSet == juce::AudioChannelSet::quadraphonic())
+        return true;
+    return outSet.isDiscreteLayout()
+        && outSet.size() >= 1
+        && outSet.size() <= static_cast<int>(lanbridge::kMaxChannels);
 }
 
 float LanBridgeAudioProcessor::nextTestSample(int channel, int mode, double sampleRate) noexcept {
@@ -489,11 +609,6 @@ void LanBridgeAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juc
     const int numChannels = buffer.getNumChannels();
     if (numSamples <= 0 || numChannels <= 0) return;
 
-    const int activeCh = juce::jlimit(1, juce::jmin(4, numChannels), getSelectedChannels());
-    const size_t needed = static_cast<size_t>(numSamples * activeCh);
-    if (interleavedScratch_.size() < needed)
-        return; // Safety guard without allocating on audio thread
-
     const double sr = (std::max)(8000.0, currentSampleRate_.load(std::memory_order_relaxed));
     const float gainLinear = juce::Decibels::decibelsToGain(apvts.getRawParameterValue("gain")->load());
     const bool muted = apvts.getRawParameterValue("mute")->load() > 0.5f;
@@ -504,15 +619,16 @@ void LanBridgeAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juc
     double sumLR = 0.0, sumLL = 0.0, sumRR = 0.0;
 
     if (isTx) {
-        // When PC system loopback is active on Standalone, the WASAPI capture thread
-        // owns FIFO writes and meters exclusively. Clear host output to prevent feedback.
-        if (systemCaptureStreaming_.load(std::memory_order_acquire)) {
+        // When external Standalone capture (XR18 / WASAPI Loopback) is active,
+        // that thread owns FIFO writes and meters exclusively. Clear host output.
+        if (multiCaptureStreaming_.load(std::memory_order_acquire)
+            || systemCaptureStreaming_.load(std::memory_order_acquire)) {
             buffer.clear();
             return;
         }
 
         const bool txActive = transport.isRunning() && transport.isSender();
-        const int txCh = juce::jlimit(1, juce::jmin(4, numChannels),
+        const int txCh = juce::jlimit(1, juce::jmin(static_cast<int>(lanbridge::kMaxChannels), numChannels),
                                       txActive ? transport.getActiveTxChannels() : getSelectedChannels());
         const size_t txNeeded = static_cast<size_t>(numSamples * txCh);
         if (interleavedScratch_.size() < txNeeded)
@@ -526,8 +642,10 @@ void LanBridgeAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juc
                     : buffer.getSample(ch, s);
                 const float v = muted ? 0.0f : raw * gainLinear;
                 interleavedScratch_[static_cast<size_t>(s * txCh + ch)] = v;
-                if (ch == 0) { l = v; peakL = juce::jmax(peakL, std::abs(v)); }
-                if (ch == 1) { r = v; peakR = juce::jmax(peakR, std::abs(v)); }
+                if ((ch % 2) == 0) peakL = juce::jmax(peakL, std::abs(v));
+                else               peakR = juce::jmax(peakR, std::abs(v));
+                if (ch == 0) l = v;
+                if (ch == 1) r = v;
             }
             if (txCh == 1) { r = l; peakR = peakL; }
             sumLR += static_cast<double>(l) * r;
@@ -537,7 +655,7 @@ void LanBridgeAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juc
         if (txActive && transport.getActiveTxChannels() == txCh)
             transport.pushAudioInterleaved(interleavedScratch_.data(), numSamples, txCh);
     } else {
-        const int rxCh = juce::jlimit(1, 4, transport.getLastRxChannels());
+        const int rxCh = juce::jlimit(1, static_cast<int>(lanbridge::kMaxChannels), transport.getLastRxChannels());
         const size_t rxNeeded = static_cast<size_t>(numSamples * rxCh);
         if (interleavedScratch_.size() < rxNeeded)
             return;
@@ -556,8 +674,10 @@ void LanBridgeAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juc
                     : interleavedScratch_[static_cast<size_t>(s * rxCh + srcCh)];
                 const float v = muted ? 0.0f : raw * gainLinear;
                 buffer.setSample(ch, s, v);
-                if (ch == 0) { l = v; peakL = juce::jmax(peakL, std::abs(v)); }
-                if (ch == 1) { r = v; peakR = juce::jmax(peakR, std::abs(v)); }
+                if ((ch % 2) == 0) peakL = juce::jmax(peakL, std::abs(v));
+                else               peakR = juce::jmax(peakR, std::abs(v));
+                if (ch == 0) l = v;
+                if (ch == 1) r = v;
             }
             if (numChannels == 1) { r = l; peakR = peakL; }
             sumLR += static_cast<double>(l) * r;

@@ -43,7 +43,7 @@ private:
     void* opusDec_ = nullptr;
     uint32_t opusDecRate_ = 0;
     uint8_t opusDecCh_ = 0;
-    uint8_t adpcmPrevStep_[4] = { 0, 0, 0, 0 };
+    uint8_t adpcmPrevStep_[kMaxChannels] = {};
 
     void releaseHandles() noexcept;
 };

@@ -144,8 +144,8 @@ void AudioCodec::releaseHandles() noexcept {
 bool AudioCodec::configure(const CodecSettings& settings) {
     releaseHandles();
     current_ = settings;
-    current_.channels = static_cast<uint8_t>((std::max)(1, (std::min)(4, static_cast<int>(settings.channels))));
-    for (int c = 0; c < 4; ++c) adpcmPrevStep_[c] = 0;
+    current_.channels = static_cast<uint8_t>((std::max)(1, (std::min)(static_cast<int>(kMaxChannels), static_cast<int>(settings.channels))));
+    for (int c = 0; c < kMaxChannels; ++c) adpcmPrevStep_[c] = 0;
 
 #if defined(LANBRIDGE_HAS_OPUS)
     if (settings.codec == CodecId::Opus && isOpusSampleRate(settings.sampleRate)) {
@@ -213,8 +213,8 @@ size_t AudioCodec::encode(const float* interleaved, int numFrames,
         const size_t bytesNeeded = headerBytes + dataBytes;
         if (bytesNeeded > dstCapacity) { outActualCodec = CodecId::Adpcm; return 0; }
 
-        int32_t pred[4] = { 0, 0, 0, 0 };
-        int stepIdx[4] = { 0, 0, 0, 0 };
+        int32_t pred[kMaxChannels] = {};
+        int stepIdx[kMaxChannels] = {};
         for (int c = 0; c < ch; ++c) {
             const int16_t s0 = floatToInt16(interleaved[c]);
             pred[c] = static_cast<int32_t>(s0);
@@ -308,7 +308,7 @@ size_t AudioCodec::encode(const float* interleaved, int numFrames,
 int AudioCodec::decode(const uint8_t* src, size_t srcBytes, CodecId codec,
                        uint32_t sampleRate, uint8_t channels,
                        float* interleavedOut, int maxFrames, bool useFec) noexcept {
-    if (interleavedOut == nullptr || maxFrames <= 0 || channels == 0 || channels > 8)
+    if (interleavedOut == nullptr || maxFrames <= 0 || channels == 0 || channels > kMaxChannels)
         return 0;
 
     const int ch = static_cast<int>(channels);
@@ -334,12 +334,12 @@ int AudioCodec::decode(const uint8_t* src, size_t srcBytes, CodecId codec,
         return frames;
     }
 
-    if (codec == CodecId::Adpcm && src != nullptr && ch <= 4) {
+    if (codec == CodecId::Adpcm && src != nullptr && ch <= kMaxChannels) {
         const size_t headerBytes = static_cast<size_t>(ch) * 4;
         if (srcBytes < headerBytes) return 0;
 
-        int32_t pred[4] = { 0, 0, 0, 0 };
-        int stepIdx[4] = { 0, 0, 0, 0 };
+        int32_t pred[kMaxChannels] = {};
+        int stepIdx[kMaxChannels] = {};
         for (int c = 0; c < ch; ++c) {
             const int16_t s0 = static_cast<int16_t>(
                 static_cast<uint16_t>(src[c * 4 + 0])
